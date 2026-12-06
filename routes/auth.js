@@ -8,10 +8,11 @@ const {
 } = require("../controllers/auth.controller");
 
 const router = express.Router();
+const { loginValidators, handleValidationErrors } = require("../middleware/validators");
 
 router.get("/check-auth", checkAuth);
 
-router.post("/login", login);
+router.post("/login", loginValidators, handleValidationErrors, login);
 
 router.post("/logout", logout);
 

@@ -15,15 +15,16 @@ const handleValidationErrors = (req, res, next) => {
  * Validadores para autenticación
  */
 const loginValidators = [
+  // Validación conservadora para no invalidar usuarios ya existentes.
   body("username")
+    .isString()
     .trim()
-    .isLength({ min: 3, max: 50 })
-    .withMessage("Username must be between 3 and 50 characters")
-    .matches(/^[a-zA-Z0-9_]+$/)
-    .withMessage("Username can only contain letters, numbers, and underscores"),
+    .isLength({ min: 1, max: 100 })
+    .withMessage("El usuario es obligatorio y no puede superar los 100 caracteres"),
   body("password")
-    .isLength({ min: 6 })
-    .withMessage("Password must be at least 6 characters long"),
+    .isString()
+    .isLength({ min: 1, max: 1024 })
+    .withMessage("La contraseña es obligatoria"),
 ];
 
 /**

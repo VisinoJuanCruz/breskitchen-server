@@ -5,7 +5,6 @@ const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
 const cookieParser = require("cookie-parser");
-const session = require("express-session");
 
 const ingredientRoutes = require("./routes/ingredient");
 const cakeRoutes = require("./routes/cake");
@@ -23,8 +22,7 @@ const validateEnvironment = () => {
     const requiredVariables = [
         "USERDATABASE",
         "PASSWORDDATABASE",
-        "JWT_SECRET",
-        "SESSION_SECRET"
+        "JWT_SECRET"
     ];
 
     const missingVariables = requiredVariables.filter(
@@ -40,16 +38,9 @@ const validateEnvironment = () => {
         process.exit(1);
     }
 
-    const secrets = ["JWT_SECRET", "SESSION_SECRET"];
-
-    for (const secret of secrets) {
-        if (process.env[secret].length < 32) {
-            console.error(
-                `Error: ${secret} debe tener al menos 32 caracteres.`
-            );
-
-            process.exit(1);
-        }
+    if (process.env.JWT_SECRET.length < 32) {
+        console.error("Error: JWT_SECRET debe tener al menos 32 caracteres.");
+        process.exit(1);
     }
 
     if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
@@ -61,33 +52,67 @@ const validateEnvironment = () => {
 };
 
 // --------------------------------------------------
-// MIDDLEWARES
+// MIDDLEWARES Y CONFIGURACIÓN DE ORIGEN
 // --------------------------------------------------
 
-app.use(cors({
-    origin: [
+const allowedOrigins = new Set(
+    [
         "http://localhost:5173",
-        "https://rosybrown-lyrebird-865308.hostingersite.com"
-    ],
-    credentials: true
-}));
+        "https://rosybrown-lyrebird-865308.hostingersite.com",
+        ...(process.env.FRONTEND_URLS || "").split(","),
+        process.env.FRONTEND_URL || "",
+    ]
+        .map((origin) => origin.trim().replace(/\/$/, ""))
+        .filter(Boolean),
+);
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.disable("x-powered-by");
+
+// Cabeceras básicas de seguridad sin agregar una dependencia adicional.
+app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    next();
+});
+
+app.use(
+    cors({
+        origin(origin, callback) {
+            // Las solicitudes sin Origin (curl/servicios internos) no necesitan CORS.
+            if (!origin || allowedOrigins.has(origin.replace(/\/$/, ""))) {
+                return callback(null, true);
+            }
+            return callback(null, false);
+        },
+        credentials: true,
+    }),
+);
+
+// Defensa CSRF basada en Origin para solicitudes de escritura desde navegadores.
+app.use((req, res, next) => {
+    const methodsWithSideEffects = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+    const origin = req.get("Origin");
+
+    if (
+        methodsWithSideEffects.has(req.method) &&
+        origin &&
+        !allowedOrigins.has(origin.replace(/\/$/, ""))
+    ) {
+        return res.status(403).json({
+            success: false,
+            error: "Origen no autorizado.",
+        });
+    }
+
+    next();
+});
+
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use(cookieParser());
 app.use(express.static("public"));
-
-app.use(session({
-    secret: process.env.SESSION_SECRET,
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-        httpOnly: true,
-        sameSite: "none",
-        secure: true,
-        maxAge: 24 * 60 * 60 * 1000
-    }
-}));
 
 // --------------------------------------------------
 // RUTAS

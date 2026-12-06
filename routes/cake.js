@@ -3,6 +3,7 @@ const upload = require("../middleware/upload");
 
 const {
   getAll,
+  getAllAdmin,
   getAllOfer,
   updateOne,
   updateOnePrice,
@@ -27,6 +28,8 @@ const parseRecipeData = require("../middleware/parseRecipeData");
 router.get("/", getAll);
 
 router.get("/ofer", getAllOfer);
+
+router.get("/admin/all", authMiddleware, getAllAdmin);
 
 router.post(
   "/",
@@ -57,7 +60,7 @@ router.put(
 );
 
 // En tu archivo de rutas en el backend (puede variar según tu estructura de archivos)
-router.get("/:id", getCakeByIdValidators, handleValidationErrors, getOne);
+router.get("/:id", authMiddleware, getCakeByIdValidators, handleValidationErrors, getOne);
 
 // Ruta para eliminar una receta por su ID
 router.delete(

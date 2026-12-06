@@ -16,37 +16,62 @@ const parseIngredients = (ingredients) => {
   throw new Error("Formato de ingredientes inválido");
 };
 
+const PUBLIC_CAKE_FIELDS = [
+  "name",
+  "description",
+  "category",
+  "price",
+  "discountRate",
+  "ofer",
+  "image",
+  "carousel",
+  "outstanding",
+  "yieldQuantity",
+  "yieldUnit",
+  "yieldName",
+].join(" ");
+
+// Catálogo público: nunca incluye ingredientes, costos ni datos internos.
 const getAll = async (req, res) => {
   try {
-    const recipes = await cakeRepository.findAll();
+    const cakes = await Cake.find()
+      .select(PUBLIC_CAKE_FIELDS)
+      .sort({ name: 1 })
+      .lean();
 
+    return res.status(200).json(cakes);
+  } catch (error) {
+    console.error("Error al obtener el catálogo público:", error);
+    return res.status(500).json({ error: "Error al obtener los productos" });
+  }
+};
+
+// Endpoint privado para el panel de gestión de recetas y costos.
+const getAllAdmin = async (req, res) => {
+  try {
+    const recipes = await cakeRepository.findAll();
     const recipesWithCosts = recipes.map((recipe) =>
       costService.calculateRecipeCost(recipe),
     );
 
-    res.json(recipesWithCosts);
+    return res.status(200).json(recipesWithCosts);
   } catch (error) {
-    console.error("Error al obtener las recetas", error);
-
-    res.status(500).json({
-      error: "Error al obtener las recetas",
-    });
+    console.error("Error al obtener las recetas administrativas:", error);
+    return res.status(500).json({ error: "Error al obtener las recetas" });
   }
 };
+
 const getAllOfer = async (req, res) => {
   try {
-    const cakes = await Cake.find({ ofer: "true" })
-      .populate({
-        path: "ingredients.ingredient",
-        select: "name unitPrice", // Incluye los campos 'name' y 'unitPrice' del ingrediente
-      })
+    const cakes = await Cake.find({ ofer: true })
+      .select(PUBLIC_CAKE_FIELDS)
       .sort({ name: 1 })
-      .exec();
+      .lean();
 
-    res.json(cakes); // Devuelve las tortas con información de ingredientes populada en formato JSON como respuesta
+    return res.status(200).json(cakes);
   } catch (error) {
-    console.error("Error al obtener las tortas", error);
-    res.status(500).json({ error: "Error al obtener las tortas" });
+    console.error("Error al obtener las ofertas:", error);
+    return res.status(500).json({ error: "Error al obtener las ofertas" });
   }
 };
 
@@ -67,6 +92,34 @@ const updateOne = async (req, res) => {
 
     if (updateData.ingredients) {
       updateData.ingredients = parseIngredients(updateData.ingredients);
+
+      const previousIngredientIds = new Set(
+        existingCake.ingredients.map((item) => String(item.ingredient)),
+      );
+      const addedIngredientIds = updateData.ingredients
+        .map((item) => item.ingredient)
+        .filter((id) => !previousIngredientIds.has(String(id)));
+
+      if (addedIngredientIds.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({
+          error: "La receta contiene un ingrediente con identificador inválido.",
+        });
+      }
+
+      if (addedIngredientIds.length > 0) {
+        const { Ingredient } = require("../models/ingredient");
+        const uniqueAddedIds = [...new Set(addedIngredientIds.map(String))];
+        const activeCount = await Ingredient.countDocuments({
+          _id: { $in: uniqueAddedIds },
+          isActive: { $ne: false },
+        });
+
+        if (activeCount !== uniqueAddedIds.length) {
+          return res.status(400).json({
+            error: "No podés agregar ingredientes archivados o inexistentes a una receta.",
+          });
+        }
+      }
     }
 
     if (updateData.price !== undefined) {
@@ -194,6 +247,26 @@ const createOne = async (req, res) => {
       });
     }
 
+    const recipeIngredients = parseIngredients(cake.ingredients);
+    const ingredientIds = recipeIngredients.map((item) => item.ingredient);
+
+    if (ingredientIds.some((id) => !mongoose.isValidObjectId(id))) {
+      return res.status(400).json({
+        error: "La receta contiene un ingrediente con identificador inválido.",
+      });
+    }
+
+    const activeIngredientsCount = await require("../models/ingredient").Ingredient.countDocuments({
+      _id: { $in: ingredientIds },
+      isActive: { $ne: false },
+    });
+
+    if (activeIngredientsCount !== new Set(ingredientIds.map(String)).size) {
+      return res.status(400).json({
+        error: "La receta contiene ingredientes archivados o inexistentes. Reactivalos antes de crear la receta.",
+      });
+    }
+
     const uploadResult = await cloudinaryService.uploadImage(
       req.file.buffer,
       "breskitchen/cakes",
@@ -219,7 +292,7 @@ const createOne = async (req, res) => {
       carousel: cake.carousel ?? false,
       outstanding: cake.outstanding ?? false,
 
-      ingredients: parseIngredients(cake.ingredients).map((ingredient) => ({
+      ingredients: recipeIngredients.map((ingredient) => ({
         ingredient: ingredient.ingredient,
         quantity: Number(ingredient.quantity),
         stage: ingredient.stage ?? "default",
@@ -275,6 +348,7 @@ const updateOnePrice = async (req, res) => {
 
 module.exports = {
   getAll,
+  getAllAdmin,
   getAllOfer,
   updateOne,
   updateOnePrice,
