@@ -11,6 +11,7 @@ const {
   deleteOne,
 } = require("../controllers/ingredient.controller");
 const authMiddleware = require("../middleware/auth");
+const requireRole = require("../middleware/requireRole");
 const {
   createIngredientValidators,
   updateIngredientPriceValidators,
@@ -20,17 +21,18 @@ const {
 } = require("../middleware/validators");
 
 const router = express.Router();
+const requireAdmin = requireRole("ADMIN");
 
-router.get("/", authMiddleware, getAll);
-router.post("/", authMiddleware, createIngredientValidators, handleValidationErrors, createOne);
+router.get("/", authMiddleware, requireAdmin, getAll);
+router.post("/", authMiddleware, requireAdmin, createIngredientValidators, handleValidationErrors, createOne);
 
-router.get("/:id/price-history", authMiddleware, getPriceHistory);
-router.patch("/:id/archive", authMiddleware, archiveOne);
-router.patch("/:id/restore", authMiddleware, restoreOne);
+router.get("/:id/price-history", authMiddleware, requireAdmin, getPriceHistory);
+router.patch("/:id/archive", authMiddleware, requireAdmin, archiveOne);
+router.patch("/:id/restore", authMiddleware, requireAdmin, restoreOne);
 
-router.put("/updatePrice/:id", authMiddleware, updateIngredientPriceValidators, handleValidationErrors, updateOnePrice);
-router.put("/updateName/:id", authMiddleware, updateIngredientNameValidators, handleValidationErrors, updateOneName);
-router.put("/:id", authMiddleware, handleValidationErrors, updateOne);
-router.delete("/:id", authMiddleware, deleteIngredientValidators, handleValidationErrors, deleteOne);
+router.put("/updatePrice/:id", authMiddleware, requireAdmin, updateIngredientPriceValidators, handleValidationErrors, updateOnePrice);
+router.put("/updateName/:id", authMiddleware, requireAdmin, updateIngredientNameValidators, handleValidationErrors, updateOneName);
+router.put("/:id", authMiddleware, requireAdmin, handleValidationErrors, updateOne);
+router.delete("/:id", authMiddleware, requireAdmin, deleteIngredientValidators, handleValidationErrors, deleteOne);
 
 module.exports = router;

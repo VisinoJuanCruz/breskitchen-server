@@ -1,4 +1,3 @@
-
 const express = require("express");
 
 const {
@@ -9,8 +8,9 @@ const {
 
 const router = express.Router();
 const { loginValidators, handleValidationErrors } = require("../middleware/validators");
+const authMiddleware = require("../middleware/auth");
 
-router.get("/check-auth", checkAuth);
+router.get("/check-auth", authMiddleware, checkAuth);
 
 router.post("/login", loginValidators, handleValidationErrors, login);
 

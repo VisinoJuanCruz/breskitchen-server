@@ -1,4 +1,3 @@
-
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 
@@ -7,31 +6,20 @@ const { User } = require("../models/user");
 const JWT_SECRET = process.env.JWT_SECRET;
 
 const checkAuth = (req, res) => {
-    const authToken = req.cookies.authToken;
-
-    if (!authToken) {
-        return res.status(401).json({ success: false });
-    }
-
-    try {
-        const decodedToken = jwt.verify(authToken, JWT_SECRET);
-
-        return res.json({
-            success: true,
-            username: decodedToken.username,
-        });
-    } catch (error) {
-        return res.status(401).json({ success: false });
-    }
+    return res.json({
+        success: true,
+        username: req.user.username,
+        role: req.user.role,
+    });
 };
 
 const login = async (req, res) => {
     const { username, password } = req.body;
 
     try {
-        const user = await User.findOne({ username });
+        const user = await User.findOne({ username }).select("+password");
 
-        if (!user) {
+        if (!user || user.isActive === false) {
             return res.status(401).json({
                 success: false,
                 error: "Usuario o contraseña incorrectos",
@@ -50,8 +38,16 @@ const login = async (req, res) => {
             });
         }
 
+        const role = user.role || "USER";
+        const authVersion = Number.isInteger(user.authVersion) ? user.authVersion : 0;
+
         const token = jwt.sign(
-            { username: user.username },
+            {
+                sub: user._id.toString(),
+                username: user.username,
+                role,
+                authVersion,
+            },
             JWT_SECRET,
             { expiresIn: "1d" }
         );
@@ -61,9 +57,10 @@ const login = async (req, res) => {
             sameSite: "None",
             secure: true,
             maxAge: 24 * 60 * 60 * 1000,
+            path: "/",
         });
 
-        return res.json({ success: true });
+        return res.json({ success: true, role, username: user.username });
 
     } catch (error) {
         console.error("Error de autenticación:", error);
@@ -75,11 +72,37 @@ const login = async (req, res) => {
     }
 };
 
-const logout = (req, res) => {
+const logout = async (req, res) => {
+    const authToken = req.cookies?.authToken;
+
+    if (authToken) {
+        try {
+            const decodedToken = jwt.verify(authToken, JWT_SECRET);
+
+            let user = null;
+
+            if (decodedToken.sub) {
+                user = await User.findById(decodedToken.sub);
+            } else if (decodedToken.username) {
+                user = await User.findOne({ username: decodedToken.username });
+            }
+
+            if (user) {
+                await User.updateOne(
+                    { _id: user._id },
+                    { $inc: { authVersion: 1 } },
+                );
+            }
+        } catch (error) {
+            // Logout debe seguir limpiando la cookie aunque el token esté expirado o sea inválido.
+        }
+    }
+
     res.clearCookie("authToken", {
         httpOnly: true,
         sameSite: "None",
         secure: true,
+        path: "/",
     });
 
     return res.json({ success: true });

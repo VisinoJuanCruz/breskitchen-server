@@ -5,8 +5,10 @@
   "main": "index.js",
   "scripts": {
     "dev": "nodemon index.js",
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node index.js"
+    "test": "node --test test/*.test.js",
+    "start": "node index.js",
+    "migrate:roles": "node scripts/migrate-owner-and-roles.js",
+    "migrate:roles:apply": "node scripts/migrate-owner-and-roles.js --apply"
   },
   "author": "Visino Juan Cruz",
   "license": "ISC",
