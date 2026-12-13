@@ -1,4 +1,3 @@
-
 require("dotenv").config();
 
 const express = require("express");
@@ -9,6 +8,9 @@ const cookieParser = require("cookie-parser");
 const ingredientRoutes = require("./routes/ingredient");
 const cakeRoutes = require("./routes/cake");
 const authRoutes = require("./routes/auth");
+const stockRoutes = require("./routes/stock");
+const catalogRoutes = require("./routes/catalog");
+const customerRoutes = require("./routes/customers");
 
 const app = express();
 
@@ -121,6 +123,9 @@ app.use(express.static("public"));
 app.use("/api", authRoutes);
 app.use("/api/ingredients", ingredientRoutes);
 app.use("/api/cakes", cakeRoutes);
+app.use("/api/stock", stockRoutes);
+app.use("/api/catalog", catalogRoutes);
+app.use("/api/customers", customerRoutes);
 
 // --------------------------------------------------
 // INICIO DEL SERVIDOR

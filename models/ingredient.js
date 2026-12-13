@@ -9,7 +9,13 @@ const ingredientSchema = new Schema(
       enum: ["kg", "g", "l", "ml", "unidad"],
       default: "kg",
     },
+    // Campo legado derivado de StockBalance. No editar ni usar para validar operaciones.
     stock: { type: Number, default: 0 },
+    stockInitializationStatus: {
+      type: String,
+      enum: ["NOT_REQUIRED", "PENDING", "CONFIRMED", "FAILED"],
+      default: "NOT_REQUIRED",
+    },
     minStock: { type: Number, default: 0 },
     unitPrice: { type: Number, default: 0 },
     defaultBrand: { type: String, default: "" },

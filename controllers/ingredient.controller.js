@@ -5,6 +5,7 @@ const { Ingredient } = require("../models/ingredient");
 const { IngredientPriceHistory } = require("../models/ingredientPriceHistory");
 const { Cake } = require("../models/cake");
 const recipeImpactService = require("../services/recipeImpact.service");
+const stockService = require("../services/stock.service");
 
 const getAll = async (req, res) => {
   try {
@@ -19,12 +20,22 @@ const getAll = async (req, res) => {
 };
 
 const createOne = async (req, res) => {
+  let createdIngredient;
+  let initialStock = 0;
+
   try {
     const data = req.body;
-    const createdIngredient = await Ingredient.create({
+    initialStock = Number(data.stock ?? 0);
+
+    if (!Number.isFinite(initialStock) || initialStock < 0) {
+      const error = new Error("El stock inicial debe ser un número positivo");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    createdIngredient = await Ingredient.create({
       name: data.name,
       unit: data.unit ?? "kg",
-      stock: data.stock ?? 0,
       minStock: data.minStock ?? 0,
       unitPrice: data.unitPrice ?? 0,
       defaultBrand: data.defaultBrand ?? "",
@@ -32,11 +43,32 @@ const createOne = async (req, res) => {
       note: data.note ?? "",
       isActive: true,
       archivedAt: null,
+      stockInitializationStatus: initialStock > 0 ? "PENDING" : "NOT_REQUIRED",
     });
+
+    if (initialStock > 0) {
+      const stockAdjustment = await stockService.createAdjustment({
+        operationId: data.stockOperationId || `initial-ingredient-${createdIngredient._id}`,
+        lineKey: `initial-ingredient-${createdIngredient._id}`,
+        itemType: "INGREDIENT",
+        itemId: createdIngredient._id,
+        delta: initialStock,
+        unit: createdIngredient.unit,
+        reason: "Carga inicial de stock al crear el ingrediente",
+        isInitial: true,
+        createdBy: req.user._id,
+      });
+
+      createdIngredient.stockInitializationStatus = stockAdjustment.status;
+      await createdIngredient.save();
+    }
+
     res.status(201).json(createdIngredient);
   } catch (error) {
     console.error("Error al crear ingrediente:", error);
-    res.status(500).json({ error: "Error al crear ingrediente" });
+    res.status(error.statusCode || 500).json({
+      error: error.statusCode ? error.message : "Error al crear ingrediente",
+    });
   }
 };
 
@@ -99,7 +131,6 @@ const updateOne = async (req, res) => {
 
       if (req.body.name !== undefined) ingredient.name = req.body.name;
       if (req.body.unit !== undefined) ingredient.unit = newUnit;
-      if (req.body.stock !== undefined) ingredient.stock = Number(req.body.stock);
       if (req.body.minStock !== undefined) ingredient.minStock = Number(req.body.minStock);
       if (priceWasSent) ingredient.unitPrice = newPrice;
       if (req.body.defaultBrand !== undefined) ingredient.defaultBrand = req.body.defaultBrand;

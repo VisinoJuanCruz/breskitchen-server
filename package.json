@@ -6,9 +6,13 @@
   "scripts": {
     "dev": "nodemon index.js",
     "test": "node --test test/*.test.js",
+    "test:unit": "node --test test/auth.authorization.test.js test/stock.test.js",
+    "test:integration": "NODE_ENV=test TEST_MONGO_REQUIRED=1 TEST_MONGO_ALLOW_EXTERNAL_DB=true node --test test/stock.integration.test.js",
     "start": "node index.js",
     "migrate:roles": "node scripts/migrate-owner-and-roles.js",
-    "migrate:roles:apply": "node scripts/migrate-owner-and-roles.js --apply"
+    "migrate:roles:apply": "node scripts/migrate-owner-and-roles.js --apply",
+    "migrate:catalog": "node scripts/migrate-cakes-to-catalog.js",
+    "migrate:catalog:apply": "node scripts/migrate-cakes-to-catalog.js --apply"
   },
   "author": "Visino Juan Cruz",
   "license": "ISC",

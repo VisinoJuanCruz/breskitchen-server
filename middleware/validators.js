@@ -47,6 +47,16 @@ const createIngredientValidators = [
     .optional()
     .isFloat({ min: 0 })
     .withMessage("Unit price must be a positive number"),
+  body("stock")
+    .optional()
+    .isFloat({ min: 0 })
+    .withMessage("El stock inicial no puede ser negativo"),
+  body("stockOperationId")
+    .optional()
+    .isString()
+    .trim()
+    .isLength({ min: 1, max: 100 })
+    .withMessage("stockOperationId inválido"),
 ];
 
 const updateIngredientPriceValidators = [
@@ -176,6 +186,60 @@ const deleteCakeValidators = [
   param("id").isMongoId().withMessage("Invalid cake ID"),
 ];
 
+/**
+ * Validadores para ajustes, recuperación e consulta de stock.
+ */
+const stockAdjustValidators = [
+  body("operationId")
+    .isString()
+    .trim()
+    .isLength({ min: 1, max: 100 })
+    .withMessage("operationId es obligatorio"),
+  body("lineKey")
+    .isString()
+    .trim()
+    .isLength({ min: 1, max: 100 }),
+  body("itemType")
+    .isIn(["INGREDIENT", "PRODUCT"])
+    .withMessage("itemType debe ser INGREDIENT o PRODUCT"),
+  body("ingredientId")
+    .if(body("itemType").equals("INGREDIENT"))
+    .isMongoId()
+    .withMessage("ingredientId debe ser un ObjectId válido"),
+  body("productId")
+    .if(body("itemType").equals("PRODUCT"))
+    .isMongoId()
+    .withMessage("productId debe ser un ObjectId válido"),
+  body("delta")
+    .toFloat()
+    .custom((value) => Number.isFinite(value) && value !== 0)
+    .withMessage("delta debe ser un número distinto de cero"),
+  body("unit")
+    .isIn(["kg", "g", "l", "ml", "unidad", "porción", "docena"])
+    .withMessage("Unidad inválida"),
+  body("reason")
+    .isString()
+    .trim()
+    .isLength({ min: 3, max: 300 })
+    .withMessage("reason debe indicar un motivo válido"),
+  body("isInitial")
+    .optional()
+    .isBoolean()
+    .withMessage("isInitial debe ser booleano"),
+];
+
+const getStockBalanceValidators = [
+  param("itemType").isIn(["INGREDIENT", "PRODUCT"]),
+  param("itemId").isMongoId(),
+];
+
+const recoverStockAdjustmentValidators = [
+  param("operationId")
+    .isString()
+    .trim()
+    .isLength({ min: 1, max: 100 }),
+];
+
 module.exports = {
   handleValidationErrors,
   loginValidators,
@@ -188,4 +252,7 @@ module.exports = {
   updateCakePriceValidators,
   getCakeByIdValidators,
   deleteCakeValidators,
+  stockAdjustValidators,
+  getStockBalanceValidators,
+  recoverStockAdjustmentValidators,
 };
