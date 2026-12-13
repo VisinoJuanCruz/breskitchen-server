@@ -6,9 +6,11 @@
   "scripts": {
     "dev": "nodemon index.js",
     "test": "node --test test/*.test.js",
-    "test:unit": "node --test test/auth.authorization.test.js test/stock.test.js test/customerOrder.service.test.js",
+    "test:unit": "node --test test/auth.authorization.test.js test/stock.test.js test/customerOrder.service.test.js test/customerPricing.service.test.js",
     "test:integration": "NODE_ENV=test TEST_MONGO_REQUIRED=1 TEST_MONGO_ALLOW_EXTERNAL_DB=true node --test test/stock.integration.test.js",
     "test:customer-orders": "DOTENV_CONFIG_PATH=.env.test NODE_ENV=test TEST_MONGO_ALLOW_EXTERNAL_DB=true node -r dotenv/config --test --test-reporter=spec test/customerOrder.integration.test.js",
+    "test:customer-pricing": "DOTENV_CONFIG_PATH=.env.test NODE_ENV=test TEST_MONGO_ALLOW_EXTERNAL_DB=true node -r dotenv/config --test --test-reporter=spec test/customerPricing.integration.test.js",
+"test:customer-pricing:unit": "node --test test/customerPricing.service.test.js",
     "start": "node index.js",
     "migrate:roles": "node scripts/migrate-owner-and-roles.js",
     "migrate:roles:apply": "node scripts/migrate-owner-and-roles.js --apply",
