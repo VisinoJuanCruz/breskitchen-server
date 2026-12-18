@@ -1,7 +1,7 @@
 const crypto = require("crypto");
 
 const { Ingredient } = require("../models/ingredient");
-const { Cake } = require("../models/cake");
+const { Product } = require("../models/product");
 const { StockAdjustment } = require("../models/stockAdjustment");
 const { StockBalance } = require("../models/stockBalance");
 const { StockMovement } = require("../models/stockMovement");
@@ -16,18 +16,21 @@ const roundQuantity = (quantity) =>
 const nearlyEqual = (left, right) =>
   Math.abs(Number(left) - Number(right)) <= EPSILON;
 
-const canonicalPayload = (payload) => {
-  const normalized = Object.fromEntries(
-    Object.entries(payload)
-      .filter(([, value]) => value !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, value]) => [
-        key,
-        typeof value === "object" && value !== null ? String(value) : value,
-      ]),
-  );
-  return JSON.stringify(normalized);
+const canonicalize = (value) => {
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    if (typeof value.toHexString === "function") return value.toHexString();
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, canonicalize(value[key])]),
+    );
+  }
+  return value;
 };
+
+const canonicalPayload = (payload) => JSON.stringify(canonicalize(payload));
 
 const getPayloadHash = (payload) =>
   crypto.createHash("sha256").update(canonicalPayload(payload)).digest("hex");
@@ -50,14 +53,43 @@ const audit = async ({
   actor,
   changes,
 }) => {
-  await AuditEvent.create({
-    entityType,
-    entityId,
-    operationId,
-    action,
-    actor,
-    changes,
-    performedAt: new Date(),
+  const eventKey = `${entityType}:${entityId}:${operationId}:${action}`;
+
+  try {
+    return await AuditEvent.create({
+      eventKey,
+      entityType,
+      entityId,
+      operationId,
+      action,
+      actor,
+      changes,
+      performedAt: new Date(),
+    });
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+
+    const existingEvent = await AuditEvent.findOne({ eventKey });
+
+    if (existingEvent) return existingEvent;
+
+    throw error;
+  }
+};
+
+const auditConfirmedAdjustment = async ({ adjustment, movement }) => {
+  await audit({
+    entityType: "StockAdjustment",
+    entityId: adjustment._id,
+    operationId: adjustment.operationId,
+    action: "CONFIRM",
+    actor: adjustment.createdBy,
+    changes: {
+      movementId: movement._id,
+      quantityBefore: movement.quantityBefore,
+      quantityAfter: movement.quantityAfter,
+      balanceVersion: movement.balanceVersion + 1,
+    },
   });
 };
 
@@ -80,13 +112,13 @@ const validateItem = async (itemType, itemId, unit) => {
   }
 
   if (itemType === "PRODUCT") {
-    const product = await Cake.findById(itemId);
+    const product = await Product.findOne({ _id: itemId, isActive: true });
     if (!product) {
       const error = new Error("Producto inexistente");
       error.statusCode = 404;
       throw error;
     }
-    if (product.yieldUnit && product.yieldUnit !== unit) {
+    if ((product.inventoryUnit || "unidad") !== unit) {
       const error = new Error(
         "La unidad no coincide con la unidad de inventario del producto",
       );
@@ -102,46 +134,106 @@ const validateItem = async (itemType, itemId, unit) => {
 };
 
 const setAdjustmentState = async (adjustmentId, update) => {
-  await StockAdjustment.updateOne({ _id: adjustmentId }, { $set: update });
+  const nextStatus = update.status;
+  const transitions = {
+    PENDING: ["CONFIRMING", "FAILED", "CANCELLED"],
+    CONFIRMING: ["CONFIRMED", "FAILED"],
+    CONFIRMED: [],
+    FAILED: [],
+    CANCELLED: [],
+  };
+
+  const current = await StockAdjustment.findById(adjustmentId);
+  if (!current) throw new Error("No existe el ajuste de stock");
+
+  if (!nextStatus || nextStatus === current.status) {
+    if (["CONFIRMED", "FAILED", "CANCELLED"].includes(current.status))
+      return current;
+    const sameStateUpdated = await StockAdjustment.findOneAndUpdate(
+      { _id: adjustmentId, status: current.status },
+      { $set: update },
+      { new: true },
+    );
+    return sameStateUpdated || current;
+  }
+
+  // Los estados terminales nunca se degradan ni se reabren automáticamente.
+  if (!transitions[current.status]?.includes(nextStatus)) {
+    if (["CONFIRMED", "FAILED", "CANCELLED"].includes(current.status))
+      return current;
+    throw Object.assign(
+      new Error(
+        `Transición inválida de ajuste: ${current.status} -> ${nextStatus}`,
+      ),
+      { statusCode: 409, code: "ADJUSTMENT_STATE_CONFLICT" },
+    );
+  }
+
+  const updated = await StockAdjustment.findOneAndUpdate(
+    { _id: adjustmentId, status: current.status },
+    { $set: update },
+    { new: true },
+  );
+  if (updated) return updated;
+
+  const latest = await StockAdjustment.findById(adjustmentId);
+  if (latest?.status === nextStatus) return latest;
+  if (["CONFIRMED", "FAILED", "CANCELLED"].includes(latest?.status))
+    return latest;
+  throw Object.assign(
+    new Error("Conflicto concurrente al actualizar el ajuste"),
+    {
+      statusCode: 409,
+      code: "ADJUSTMENT_STATE_CONFLICT",
+    },
+  );
 };
 
 const unlockBalance = async (balance, operationId) => {
   if (!balance?._id) return;
-  await StockBalance.updateOne(
-    { _id: balance._id, processingOperationId: operationId },
-    { $set: { processingOperationId: null, processingExpiresAt: null } },
-  );
+  const filter = {
+    _id: balance._id,
+    processingOperationId: operationId,
+    processingAttemptId: balance.processingAttemptId || null,
+  };
+  await StockBalance.updateOne(filter, {
+    $set: {
+      processingOperationId: null,
+      processingAttemptId: null,
+      processingExpiresAt: null,
+    },
+  });
 };
 
-const acquireBalanceLock = async ({ itemType, itemId, operationId, unit }) => {
+const acquireBalanceLock = async ({
+  itemType,
+  itemId,
+  operationId,
+  attemptId,
+  unit,
+  recovery = false,
+}) => {
   const baseFilter = itemKeyFilter(itemType, itemId);
   let balance = await getBalanceForItem(itemType, itemId);
 
   if (!balance) {
     try {
-      balance = await StockBalance.findOneAndUpdate(
-        baseFilter,
-        {
-          $setOnInsert: {
-            itemType,
-            ...(itemType === "INGREDIENT"
-              ? { ingredient: itemId, product: null }
-              : { product: itemId, ingredient: null }),
-            quantity: 0,
-            unit,
-            version: 0,
-          },
-          $set: {
-            processingOperationId: operationId,
-            processingExpiresAt: new Date(Date.now() + LOCK_MS),
-          },
-        },
-        { upsert: true, new: true, setDefaultsOnInsert: true },
-      );
+      balance = await StockBalance.create({
+        itemType,
+        ...(itemType === "INGREDIENT"
+          ? { ingredient: itemId, product: null }
+          : { product: itemId, ingredient: null }),
+        quantity: 0,
+        unit,
+        version: 0,
+        processingOperationId: operationId,
+        processingAttemptId: attemptId,
+        processingExpiresAt: new Date(Date.now() + LOCK_MS),
+      });
+      return balance;
     } catch (error) {
       if (!isDuplicateKeyError(error)) throw error;
       balance = await getBalanceForItem(itemType, itemId);
-
       if (!balance) {
         throw Object.assign(
           new Error("No se pudo recuperar el saldo creado concurrentemente"),
@@ -151,136 +243,115 @@ const acquireBalanceLock = async ({ itemType, itemId, operationId, unit }) => {
           },
         );
       }
-
-      if (balance.unit !== unit) {
-        throw Object.assign(
-          new Error(
-            "La unidad no coincide con la unidad de inventario del artículo",
-          ),
-          {
-            statusCode: 400,
-          },
-        );
-      }
-
-      const now = new Date();
-      if (
-        balance.processingOperationId &&
-        balance.processingOperationId !== operationId &&
-        balance.processingExpiresAt &&
-        balance.processingExpiresAt > now
-      ) {
-        throw Object.assign(
-          new Error("El artículo está siendo procesado por otra operación"),
-          {
-            statusCode: 409,
-            code: "STOCK_ITEM_BUSY",
-          },
-        );
-      }
-
-      balance = await StockBalance.findOneAndUpdate(
-        {
-          ...baseFilter,
-          version: balance.version,
-          $or: [
-            { processingOperationId: null },
-            { processingOperationId: operationId },
-            { processingExpiresAt: { $lte: now } },
-          ],
-        },
-        {
-          $set: {
-            processingOperationId: operationId,
-            processingExpiresAt: new Date(Date.now() + LOCK_MS),
-          },
-        },
-        { new: true },
-      );
-
-      if (!balance) {
-        throw Object.assign(
-          new Error("No se pudo bloquear el saldo creado concurrentemente"),
-          {
-            statusCode: 409,
-            code: "STOCK_CONFLICT",
-          },
-        );
-      }
     }
-  } else {
-    if (balance.unit !== unit) {
-      const error = new Error(
+  }
+
+  if (balance.unit !== unit) {
+    throw Object.assign(
+      new Error(
         "La unidad no coincide con la unidad de inventario del artículo",
-      );
-      error.statusCode = 400;
-      throw error;
-    }
+      ),
+      { statusCode: 400, code: "STOCK_UNIT_MISMATCH" },
+    );
+  }
 
-    const now = new Date();
-    const lockOwner = balance.processingOperationId;
-    const lockExpired =
-      !balance.processingExpiresAt || balance.processingExpiresAt <= now;
+  const now = new Date();
+  const lockOwner = balance.processingOperationId;
+  const lockExpired =
+    !balance.processingExpiresAt || balance.processingExpiresAt <= now;
 
-    if (lockOwner && lockOwner !== operationId && !lockExpired) {
-      const error = new Error(
-        "El artículo está siendo procesado por otra operación",
-      );
-      error.statusCode = 409;
-      error.code = "STOCK_ITEM_BUSY";
-      throw error;
-    }
-
-    if (lockOwner && lockOwner !== operationId && lockExpired) {
-      await reconcileExpiredLock(balance);
-      balance = await getBalanceForItem(itemType, itemId);
-      if (
-        balance?.processingOperationId &&
-        balance.processingOperationId !== operationId
-      ) {
-        const error = new Error("El bloqueo vencido no pudo reconciliarse");
-        error.statusCode = 409;
-        error.code = "STOCK_LOCK_NOT_RECONCILED";
-        throw error;
-      }
-    }
-
-    balance = await StockBalance.findOneAndUpdate(
+  if (lockOwner && lockOwner !== operationId && !lockExpired) {
+    throw Object.assign(
+      new Error("El artículo está siendo procesado por otra operación"),
       {
-        ...baseFilter,
+        statusCode: 409,
+        code: "STOCK_ITEM_BUSY",
+      },
+    );
+  }
+
+  if (lockOwner && lockOwner !== operationId && lockExpired) {
+    await reconcileExpiredLock(balance);
+    balance = await getBalanceForItem(itemType, itemId);
+    if (balance?.processingOperationId) {
+      throw Object.assign(
+        new Error("El bloqueo vencido no pudo reconciliarse"),
+        {
+          statusCode: 409,
+          code: "STOCK_LOCK_NOT_RECONCILED",
+        },
+      );
+    }
+  } else if (lockOwner === operationId) {
+    if (!recovery) {
+      throw Object.assign(new Error("La operación ya está siendo procesada"), {
+        statusCode: 409,
+        code: "STOCK_ITEM_BUSY",
+      });
+    }
+
+    // La recuperación conserva el attemptId original.
+    // El movimiento puede depender de ese identificador para validar
+    // que el saldo ya fue aplicado por esta operación.
+    const recoveredLock = await StockBalance.findOneAndUpdate(
+      {
+        _id: balance._id,
         version: balance.version,
-        $or: [
-          { processingOperationId: null },
-          { processingOperationId: operationId },
-          { processingExpiresAt: { $lte: now } },
-        ],
+        processingOperationId: operationId,
+        processingAttemptId: balance.processingAttemptId ?? null,
       },
       {
         $set: {
           processingOperationId: operationId,
+          processingAttemptId: balance.processingAttemptId || attemptId,
           processingExpiresAt: new Date(Date.now() + LOCK_MS),
         },
       },
       { new: true },
     );
 
-    if (!balance) {
-      const error = new Error(
-        "No se pudo bloquear el artículo por concurrencia",
+    if (!recoveredLock) {
+      throw Object.assign(
+        new Error("No se pudo recuperar el bloqueo de la operación"),
+        { statusCode: 409, code: "STOCK_LOCK_LOST" },
       );
-      error.statusCode = 409;
-      error.code = "STOCK_CONFLICT";
-      throw error;
     }
+
+    return recoveredLock;
   }
 
-  if (!balance) {
-    const error = new Error("No se pudo inicializar o bloquear el saldo");
-    error.statusCode = 409;
-    throw error;
-  }
+  const lockTime = new Date();
+  const locked = await StockBalance.findOneAndUpdate(
+    {
+      ...baseFilter,
+      version: balance.version,
+      $or: [
+        { processingOperationId: null },
+        { processingOperationId: { $exists: false } },
+        { processingExpiresAt: null },
+        { processingExpiresAt: { $lte: lockTime } },
+      ],
+    },
+    {
+      $set: {
+        processingOperationId: operationId,
+        processingAttemptId: attemptId,
+        processingExpiresAt: new Date(Date.now() + LOCK_MS),
+      },
+    },
+    { new: true },
+  );
 
-  return balance;
+  if (!locked) {
+    throw Object.assign(
+      new Error("No se pudo bloquear el artículo por concurrencia"),
+      {
+        statusCode: 409,
+        code: "STOCK_CONFLICT",
+      },
+    );
+  }
+  return locked;
 };
 
 const movementMatchesAdjustment = (movement, adjustment, payloadHash) => {
@@ -292,6 +363,14 @@ const movementMatchesAdjustment = (movement, adjustment, payloadHash) => {
   if (movement.itemType !== adjustment.itemType) return false;
   if (movement.delta !== adjustment.delta) return false;
   if (movement.unit !== adjustment.unit) return false;
+  if (movement.reason !== adjustment.reason) return false;
+  if (
+    movement.movementType !==
+    (adjustment.isInitial ? "INITIAL_ADJUSTMENT" : "ADJUSTMENT")
+  )
+    return false;
+  if (movement.referenceType !== "STOCK_ADJUSTMENT") return false;
+  if (String(movement.referenceId) !== String(adjustment._id)) return false;
   if (String(movement.createdBy) !== String(adjustment.createdBy)) return false;
 
   if (adjustment.itemType === "INGREDIENT") {
@@ -384,6 +463,7 @@ const applyBalanceAtomically = async ({ adjustment, movement, balance }) => {
   const filter = {
     _id: balance._id,
     processingOperationId: adjustment.operationId,
+    processingAttemptId: balance.processingAttemptId,
     version: movement.balanceVersion,
     unit: movement.unit,
     ...itemFilter,
@@ -418,8 +498,8 @@ const applyBalanceAtomically = async ({ adjustment, movement, balance }) => {
       nearlyEqual(latest.quantity, movement.quantityAfter) &&
       latest.version === movement.balanceVersion + 1 &&
       latest.unit === movement.unit &&
-      (!latest.processingOperationId ||
-        latest.processingOperationId === adjustment.operationId)
+      latest.processingOperationId === adjustment.operationId &&
+      latest.processingAttemptId === balance.processingAttemptId
     ) {
       return { applied: true, balance: latest, alreadyApplied: true };
     }
@@ -427,7 +507,9 @@ const applyBalanceAtomically = async ({ adjustment, movement, balance }) => {
     if (
       latest &&
       nearlyEqual(latest.quantity, movement.quantityBefore) &&
-      latest.version === movement.balanceVersion
+      latest.version === movement.balanceVersion &&
+      latest.processingOperationId === adjustment.operationId &&
+      latest.processingAttemptId === balance.processingAttemptId
     ) {
       return { applied: false, balance: latest, alreadyApplied: false };
     }
@@ -473,19 +555,67 @@ const markMovementStatus = async (movementId, fromStatus, toStatus) => {
 };
 
 const verifyConfirmedState = async ({ adjustment, balance, movement }) => {
-  if (!movement) return false;
-  if (movement.status !== "CONFIRMED") return false;
-
-  const latestBalance = await StockBalance.findById(balance._id);
-  if (!latestBalance) return false;
-  if (latestBalance.version !== movement.balanceVersion + 1) return false;
-  if (!nearlyEqual(latestBalance.quantity, movement.quantityAfter))
+  if (!movement || movement.status !== "CONFIRMED") return false;
+  if (!movementMatchesAdjustment(movement, adjustment, adjustment.payloadHash))
     return false;
-  if (latestBalance.processingOperationId === adjustment.operationId)
+  if (
+    !Number.isFinite(movement.quantityBefore) ||
+    !Number.isFinite(movement.quantityAfter) ||
+    !Number.isFinite(movement.balanceVersion) ||
+    movement.balanceVersion < 0 ||
+    !Number.isFinite(movement.delta)
+  )
     return false;
-  if (latestBalance.unit !== movement.unit) return false;
+  if (
+    !nearlyEqual(
+      roundQuantity(movement.quantityBefore + movement.delta),
+      movement.quantityAfter,
+    )
+  )
+    return false;
+  if (movement.unit !== adjustment.unit) return false;
 
-  return true;
+  const latestBalance = await StockBalance.findById(balance._id).lean();
+  if (!latestBalance || latestBalance.unit !== movement.unit) return false;
+
+  const itemFilter = itemKeyFilter(
+    movement.itemType,
+    movement.itemType === "INGREDIENT" ? movement.ingredient : movement.product,
+  );
+  const history = await StockMovement.find({
+    ...itemFilter,
+    status: "CONFIRMED",
+    balanceVersion: { $gte: movement.balanceVersion },
+  })
+    .sort({ balanceVersion: 1, createdAt: 1, _id: 1 })
+    .lean();
+
+  let expectedVersion = movement.balanceVersion;
+  let expectedQuantity = movement.quantityBefore;
+  let foundCurrentMovement = false;
+
+  for (const entry of history) {
+    if (entry.balanceVersion !== expectedVersion) return false;
+    if (!nearlyEqual(entry.quantityBefore, expectedQuantity)) return false;
+    if (
+      !nearlyEqual(
+        roundQuantity(entry.quantityBefore + entry.delta),
+        entry.quantityAfter,
+      )
+    )
+      return false;
+    if (entry.unit !== movement.unit) return false;
+
+    if (String(entry._id) === String(movement._id)) foundCurrentMovement = true;
+    expectedQuantity = entry.quantityAfter;
+    expectedVersion += 1;
+  }
+
+  return (
+    foundCurrentMovement &&
+    expectedVersion === latestBalance.version &&
+    nearlyEqual(expectedQuantity, latestBalance.quantity)
+  );
 };
 
 const reconcileMovement = async ({
@@ -495,7 +625,6 @@ const reconcileMovement = async ({
   movement,
 }) => {
   if (!movementMatchesAdjustment(movement, adjustment, payloadHash)) {
-    await setAdjustmentState(adjustment._id, { status: "FAILED" });
     throw Object.assign(
       new Error(
         "El movimiento existente no coincide con la operación original",
@@ -508,9 +637,13 @@ const reconcileMovement = async ({
   }
 
   if (movement.status === "CONFIRMED") {
-    const valid = await verifyConfirmedState({ adjustment, balance, movement });
+    const valid = await verifyConfirmedState({
+      adjustment,
+      balance,
+      movement,
+    });
+
     if (!valid) {
-      await setAdjustmentState(adjustment._id, { status: "FAILED" });
       throw Object.assign(
         new Error("Movimiento confirmado con saldo o versión inconsistente"),
         {
@@ -524,7 +657,12 @@ const reconcileMovement = async ({
       status: "CONFIRMED",
       confirmedAt: adjustment.confirmedAt || new Date(),
     });
+
+    // Garantizar que la auditoría exista incluso durante una recuperación.
+    await auditConfirmedAdjustment({ adjustment, movement });
+
     await unlockBalance(balance, adjustment.operationId);
+
     return await StockAdjustment.findById(adjustment._id);
   }
 
@@ -536,7 +674,6 @@ const reconcileMovement = async ({
 
   const latestBalance = await StockBalance.findById(balance._id);
   if (!latestBalance) {
-    await setAdjustmentState(adjustment._id, { status: "FAILED" });
     throw Object.assign(
       new Error("Saldo desaparecido durante la recuperación"),
       {
@@ -545,11 +682,23 @@ const reconcileMovement = async ({
       },
     );
   }
+  if (
+    latestBalance.processingOperationId !== adjustment.operationId ||
+    latestBalance.processingAttemptId !== balance.processingAttemptId
+  ) {
+    throw Object.assign(
+      new Error(
+        "El intento perdió la propiedad del lock durante la recuperación",
+      ),
+      { statusCode: 409, code: "STOCK_LOCK_LOST" },
+    );
+  }
 
   if (
     nearlyEqual(latestBalance.quantity, movement.quantityBefore) &&
     latestBalance.version === movement.balanceVersion &&
-    latestBalance.processingOperationId === adjustment.operationId
+    latestBalance.processingOperationId === adjustment.operationId &&
+    latestBalance.processingAttemptId === balance.processingAttemptId
   ) {
     const result = await applyBalanceAtomically({
       adjustment,
@@ -558,7 +707,6 @@ const reconcileMovement = async ({
     });
 
     if (!result.applied) {
-      await setAdjustmentState(adjustment._id, { status: "FAILED" });
       throw Object.assign(
         new Error("El saldo no pudo aplicarse de forma segura"),
         {
@@ -580,29 +728,29 @@ const reconcileMovement = async ({
     nearlyEqual(reconciledBalance.quantity, movement.quantityAfter) &&
     reconciledBalance.version === movement.balanceVersion + 1 &&
     reconciledBalance.unit === movement.unit &&
-    reconciledBalance.processingOperationId === adjustment.operationId
+    reconciledBalance.processingOperationId === adjustment.operationId &&
+    reconciledBalance.processingAttemptId === balance.processingAttemptId
   ) {
     await markMovementStatus(movement._id, "PENDING", "BALANCE_APPLIED");
     movement.status = "BALANCE_APPLIED";
   }
 
   if (movement.status === "BALANCE_APPLIED") {
-    if (
-      !reconciledBalance ||
-      !nearlyEqual(reconciledBalance.quantity, movement.quantityAfter) ||
-      reconciledBalance.version !== movement.balanceVersion + 1 ||
-      reconciledBalance.unit !== movement.unit ||
-      reconciledBalance.processingOperationId !== adjustment.operationId
-    ) {
-      await markMovementStatus(movement._id, "BALANCE_APPLIED", "FAILED");
-      await setAdjustmentState(adjustment._id, { status: "FAILED" });
-      await unlockBalance(reconciledBalance || balance, adjustment.operationId);
+    const finalBalance = await StockBalance.findById(balance._id);
+    const validAppliedState =
+      finalBalance &&
+      nearlyEqual(finalBalance.quantity, movement.quantityAfter) &&
+      finalBalance.version === movement.balanceVersion + 1 &&
+      finalBalance.unit === movement.unit &&
+      finalBalance.processingOperationId === adjustment.operationId &&
+      finalBalance.processingAttemptId === balance.processingAttemptId;
+
+    if (!validAppliedState) {
       throw Object.assign(
-        new Error("Movimiento aplicado con saldo o versión inconsistente"),
-        {
-          statusCode: 409,
-          code: "STOCK_INCONSISTENT",
-        },
+        new Error(
+          "No se puede confirmar: el saldo no coincide con el movimiento aplicado",
+        ),
+        { statusCode: 409, code: "STOCK_APPLIED_STATE_INCONSISTENT" },
       );
     }
 
@@ -611,27 +759,12 @@ const reconcileMovement = async ({
       status: "CONFIRMED",
       confirmedAt: new Date(),
     });
-    await unlockBalance(reconciledBalance, adjustment.operationId);
-
-    await audit({
-      entityType: "StockAdjustment",
-      entityId: adjustment._id,
-      operationId: adjustment.operationId,
-      action: "CONFIRM",
-      actor: adjustment.createdBy,
-      changes: {
-        movementId: movement._id,
-        quantityBefore: movement.quantityBefore,
-        quantityAfter: movement.quantityAfter,
-        balanceVersion: reconciledBalance.version,
-      },
-    });
-
+    await auditConfirmedAdjustment({ adjustment, movement });
+    await unlockBalance(finalBalance, adjustment.operationId);
     return await StockAdjustment.findById(adjustment._id);
   }
 
-  await setAdjustmentState(adjustment._id, { status: "FAILED" });
-  await unlockBalance(reconciledBalance || balance, adjustment.operationId);
+  await unlockBalance(balance, adjustment.operationId);
   throw Object.assign(new Error("Estado de movimiento no recuperable"), {
     statusCode: 409,
     code: "STOCK_RECOVERY_FAILED",
@@ -649,11 +782,47 @@ async function reconcileExpiredLock(balance) {
       code: "STOCK_LOCK_WITHOUT_OPERATION",
     });
   }
-  await processAdjustment(adjustment);
+  await processAdjustment(adjustment, { recovery: true });
 }
 
-async function processAdjustment(adjustment) {
+const waitForAdjustmentCompletion = async (adjustmentId) => {
+  const timeoutMs = LOCK_MS;
+  const intervalMs = 50;
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < timeoutMs) {
+    const latest = await StockAdjustment.findById(adjustmentId);
+
+    if (!latest) {
+      throw Object.assign(
+        new Error("La operación desapareció durante su procesamiento"),
+        { statusCode: 404, code: "ADJUSTMENT_NOT_FOUND" },
+      );
+    }
+
+    if (latest.status === "CONFIRMED") {
+      return latest;
+    }
+
+    if (["FAILED", "CANCELLED"].includes(latest.status)) {
+      throw Object.assign(
+        new Error("La operación terminó con estado " + latest.status),
+        { statusCode: 409, code: "ADJUSTMENT_TERMINAL" },
+      );
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+
+  throw Object.assign(new Error("La operación continúa siendo procesada"), {
+    statusCode: 409,
+    code: "STOCK_ITEM_BUSY",
+  });
+};
+
+async function processAdjustment(adjustment, { recovery = false } = {}) {
   let balance = null;
+  const attemptId = crypto.randomUUID();
 
   try {
     if (!adjustment.ingredient && !adjustment.product) {
@@ -668,10 +837,17 @@ async function processAdjustment(adjustment) {
         ? adjustment.ingredient
         : adjustment.product;
 
-    await validateItem(adjustment.itemType, itemId, adjustment.unit);
+    if (adjustment.status === "FAILED" || adjustment.status === "CANCELLED") {
+      throw Object.assign(
+        new Error(
+          "La operación está en un estado terminal y no puede reintentarse automáticamente",
+        ),
+        { statusCode: 409, code: "ADJUSTMENT_TERMINAL" },
+      );
+    }
 
-    // Una operación confirmada solamente se verifica.
-    // No debe adquirir nuevamente el bloqueo.
+    // Una operación confirmada solamente se verifica. El artículo puede
+    // haberse archivado posteriormente: su historia no depende de que siga activo.
     if (adjustment.status === "CONFIRMED") {
       const confirmedBalance = await getBalanceForItem(
         adjustment.itemType,
@@ -709,16 +885,69 @@ async function processAdjustment(adjustment) {
         );
       }
 
+      // Si faltó la auditoría, se genera en esta recuperación.
+      await auditConfirmedAdjustment({ adjustment, movement });
+
+      // Sólo libera el bloqueo si todavía pertenece a esta operación.
+      await unlockBalance(confirmedBalance, adjustment.operationId);
+
       return adjustment;
     }
 
+    await validateItem(adjustment.itemType, itemId, adjustment.unit);
+
     // Para operaciones no confirmadas, adquirir el bloqueo una sola vez.
-    balance = await acquireBalanceLock({
-      itemType: adjustment.itemType,
-      itemId,
-      operationId: adjustment.operationId,
-      unit: adjustment.unit,
-    });
+    try {
+      balance = await acquireBalanceLock({
+        itemType: adjustment.itemType,
+        itemId,
+        operationId: adjustment.operationId,
+        attemptId,
+        unit: adjustment.unit,
+        recovery,
+      });
+    } catch (error) {
+      // Una ejecución normal no debe apropiarse del bloqueo de otra
+      // ejecución del mismo operationId.
+      // Espera el resultado de la primera ejecución.
+      if (
+        !recovery &&
+        ["STOCK_ITEM_BUSY", "STOCK_CONFLICT"].includes(error.code)
+      ) {
+        return waitForAdjustmentCompletion(adjustment._id);
+      }
+
+      throw error;
+    }
+
+    if (adjustment.isInitial) {
+      const itemFilter = itemKeyFilter(adjustment.itemType, itemId);
+      const ownMovement = await StockMovement.findOne({
+        operationId: adjustment.operationId,
+        lineKey: adjustment.lineKey,
+      });
+      const previousMovement = ownMovement
+        ? null
+        : await StockMovement.findOne({
+            ...itemFilter,
+            operationId: { $ne: adjustment.operationId },
+          });
+      if (
+        !ownMovement &&
+        (previousMovement ||
+          Number(balance.version) !== 0 ||
+          !nearlyEqual(balance.quantity, 0))
+      ) {
+        await setAdjustmentState(adjustment._id, { status: "FAILED" });
+        await unlockBalance(balance, adjustment.operationId);
+        throw Object.assign(
+          new Error(
+            "El stock inicial ya fue registrado o el artículo tiene movimientos previos",
+          ),
+          { statusCode: 409, code: "INITIAL_STOCK_ALREADY_SET" },
+        );
+      }
+    }
 
     await setAdjustmentState(adjustment._id, { status: "CONFIRMING" });
 
@@ -737,51 +966,118 @@ async function processAdjustment(adjustment) {
       movement,
     });
   } catch (error) {
-    if (balance) {
-      await unlockBalance(balance, adjustment.operationId);
-
-      try {
-        const movement = await StockMovement.findOne({
-          operationId: adjustment.operationId,
-          lineKey: adjustment.lineKey,
-        });
-
-        if (movement?.status === "PENDING") {
-          const reconciled = await StockBalance.findById(balance._id);
-
-          if (
-            reconciled &&
-            nearlyEqual(reconciled.quantity, movement.quantityAfter) &&
-            reconciled.version === movement.balanceVersion + 1 &&
-            reconciled.unit === movement.unit &&
-            (!reconciled.processingOperationId ||
-              reconciled.processingOperationId === adjustment.operationId)
-          ) {
-            await markMovementStatus(
-              movement._id,
-              "PENDING",
-              "BALANCE_APPLIED",
-            );
-          }
-        }
-      } catch (recoveryError) {
-        await setAdjustmentState(adjustment._id, { status: "FAILED" });
-      }
-
+    if (!balance) {
+      // Si no se adquirió el bloqueo, no hay que modificar el saldo.
+      // Los errores transitorios o de concurrencia deben poder recuperarse.
       if (
-        [
-          "NEGATIVE_STOCK",
-          "MOVEMENT_CONFLICT",
-          "STOCK_CONFIRMED_INCONSISTENT",
-          "STOCK_INCONSISTENT",
-        ].includes(error.code)
+        ["NEGATIVE_STOCK", "INITIAL_STOCK_ALREADY_SET"].includes(error.code) ||
+        [400, 404].includes(error.statusCode)
       ) {
         await setAdjustmentState(adjustment._id, { status: "FAILED" });
-      } else if (adjustment.status !== "CONFIRMED") {
-        await setAdjustmentState(adjustment._id, { status: "CONFIRMING" });
       }
-    } else if (adjustment.status !== "CONFIRMED") {
+
+      throw error;
+    }
+
+    let movement;
+    let latestBalance;
+
+    try {
+      movement = await StockMovement.findOne({
+        operationId: adjustment.operationId,
+        lineKey: adjustment.lineKey,
+      });
+
+      latestBalance = await StockBalance.findById(balance._id);
+    } catch (recoveryError) {
+      // No liberar el bloqueo si ni siquiera pudimos determinar
+      // si el movimiento ya modificó el saldo.
+      throw error;
+    }
+
+    // Caso 1: el movimiento ya fue confirmado.
+    // Nunca degradar el ajuste por un error posterior, por ejemplo,
+    // un fallo al guardar la auditoría.
+    if (movement?.status === "CONFIRMED") {
+      const isConsistent =
+        latestBalance &&
+        (await verifyConfirmedState({
+          adjustment,
+          balance: latestBalance,
+          movement,
+        }));
+
+      if (!isConsistent) {
+        throw Object.assign(
+          new Error(
+            "El movimiento está confirmado, pero su estado no es consistente.",
+          ),
+          {
+            statusCode: 409,
+            code: "STOCK_CONFIRMED_INCONSISTENT",
+          },
+        );
+      }
+
+      await setAdjustmentState(adjustment._id, {
+        status: "CONFIRMED",
+        confirmedAt: adjustment.confirmedAt || new Date(),
+      });
+
+      await auditConfirmedAdjustment({ adjustment, movement });
+
+      await unlockBalance(balance, adjustment.operationId);
+
+      return await StockAdjustment.findById(adjustment._id);
+    }
+
+    // Caso 2: el saldo ya fue aplicado, pero el movimiento todavía
+    // no llegó a CONFIRMED. Hay que conservar el bloqueo para recuperar.
+    const balanceWasApplied =
+      movement &&
+      latestBalance &&
+      nearlyEqual(latestBalance.quantity, movement.quantityAfter) &&
+      latestBalance.version === movement.balanceVersion + 1 &&
+      latestBalance.unit === movement.unit &&
+      latestBalance.processingOperationId === adjustment.operationId &&
+      latestBalance.processingAttemptId === balance.processingAttemptId;
+
+    if (
+      movement &&
+      (movement.status === "BALANCE_APPLIED" ||
+        (movement.status === "PENDING" && balanceWasApplied))
+    ) {
+      if (movement.status === "PENDING" && balanceWasApplied) {
+        await markMovementStatus(movement._id, "PENDING", "BALANCE_APPLIED");
+      }
+
+      await setAdjustmentState(adjustment._id, {
+        status: "CONFIRMING",
+      });
+
+      // No liberar el bloqueo: la operación todavía necesita reconciliarse.
+      throw error;
+    }
+
+    // Caso 3: movimiento fallido o reversado.
+    if (movement?.status === "FAILED" || movement?.status === "REVERSED") {
       await setAdjustmentState(adjustment._id, { status: "FAILED" });
+      await unlockBalance(balance, adjustment.operationId);
+      throw error;
+    }
+
+    // Caso 4: el saldo no fue aplicado. Es seguro liberar el bloqueo.
+    await unlockBalance(balance, adjustment.operationId);
+
+    if (
+      ["NEGATIVE_STOCK", "INITIAL_STOCK_ALREADY_SET"].includes(error.code) ||
+      [400, 404].includes(error.statusCode)
+    ) {
+      await setAdjustmentState(adjustment._id, { status: "FAILED" });
+    } else {
+      await setAdjustmentState(adjustment._id, {
+        status: "CONFIRMING",
+      });
     }
 
     throw error;
@@ -798,7 +1094,11 @@ const normalizePayload = (input) => {
   const itemType =
     typeof input.itemType === "string" ? input.itemType.trim() : "";
   const itemId =
-    input.itemType === "INGREDIENT" ? input.ingredientId : input.productId;
+    itemType === "INGREDIENT"
+      ? input.ingredientId
+      : itemType === "PRODUCT"
+        ? input.productId
+        : null;
   const delta = roundQuantity(input.delta);
   const unit = typeof input.unit === "string" ? input.unit.trim() : "";
   const reason = typeof input.reason === "string" ? input.reason.trim() : "";
@@ -841,8 +1141,6 @@ const createAdjustment = async (input) => {
     throw error;
   }
 
-  await validateItem(payload.itemType, payload.itemId, payload.unit);
-
   const payloadHash = getPayloadHash(payload);
   let adjustment = await StockAdjustment.findOne({
     operationId: payload.operationId,
@@ -866,6 +1164,8 @@ const createAdjustment = async (input) => {
     adjustment.lineKey = adjustment.lineKey || payload.lineKey;
     return processAdjustment(adjustment);
   }
+
+  await validateItem(payload.itemType, payload.itemId, payload.unit);
 
   const balance = await getBalanceForItem(payload.itemType, payload.itemId);
   const existingMovement = await StockMovement.findOne({
@@ -943,7 +1243,7 @@ const recoverAdjustment = async (operationId) => {
     throw error;
   }
 
-  return processAdjustment(adjustment);
+  return processAdjustment(adjustment, { recovery: true });
 };
 
 const calculateStockResult = (quantityBefore, delta) => {
@@ -964,9 +1264,10 @@ const getRecoveryState = (currentQuantity, quantityBefore, quantityAfter) => {
 
 const canAcquireLock = (balance, operationId, now = new Date()) => {
   if (!balance?.processingOperationId) return "AVAILABLE";
-  if (balance.processingOperationId === operationId) return "SAME_OPERATION";
   if (!balance.processingExpiresAt || balance.processingExpiresAt <= now)
     return "EXPIRED";
+  if (balance.processingOperationId === operationId)
+    return "SAME_OPERATION_BUSY";
   return "BUSY";
 };
 
