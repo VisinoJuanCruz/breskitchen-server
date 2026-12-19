@@ -1,4 +1,3 @@
-
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const mongoose = require("mongoose");
@@ -12,46 +11,13 @@ const { Customer } = require("../models/customer");
 const { Category } = require("../models/category");
 const { Product } = require("../models/product");
 const { CustomerProductPrice } = require("../models/customerProductPrice");
+const {
+  connectTestDatabase,
+  assertTestDatabase,
+} = require("./helpers/testDatabase");
 
 const TEST_RUN_ID = randomUUID();
 const TEST_PREFIX = `customer-pricing-test-${TEST_RUN_ID}`;
-
-const buildTestMongoUri = () => {
-  if (process.env.NODE_ENV !== "test") {
-    throw new Error("La conexión requiere NODE_ENV=test");
-  }
-
-  if (process.env.TEST_MONGO_ALLOW_EXTERNAL_DB !== "true") {
-    throw new Error("La conexión externa de tests no está habilitada");
-  }
-
-  const {
-    USERDATABASE,
-    PASSWORDDATABASE,
-    MONGODB_DATABASE,
-    JWT_SECRET,
-  } = process.env;
-
-  if (!USERDATABASE || !PASSWORDDATABASE || !MONGODB_DATABASE) {
-    throw new Error("Faltan variables de conexión en .env.test");
-  }
-
-  if (!JWT_SECRET || JWT_SECRET.length < 32) {
-    throw new Error("JWT_SECRET inválido o demasiado corto");
-  }
-
-  if (MONGODB_DATABASE !== "develop") {
-    throw new Error("Los tests solamente pueden ejecutarse contra develop");
-  }
-
-  return (
-    `mongodb+srv://${encodeURIComponent(USERDATABASE)}` +
-    `:${encodeURIComponent(PASSWORDDATABASE)}` +
-    `@breskitchencluster.hqmk53c.mongodb.net/${MONGODB_DATABASE}`
-  );
-};
-
-const TEST_MONGO_URI = buildTestMongoUri();
 
 const userIds = [];
 const customerIds = [];
@@ -193,13 +159,7 @@ const userRequest = (path, options = {}) =>
 const jsonBody = (data) => JSON.stringify(data);
 
 const cleanup = async () => {
-  if (process.env.NODE_ENV !== "test") {
-    throw new Error("Limpieza bloqueada: NODE_ENV debe ser test");
-  }
-
-  if (mongoose.connection.name !== "develop") {
-    throw new Error("Limpieza bloqueada: la base debe ser develop");
-  }
+  assertTestDatabase();
 
   if (customerIds.length) {
     await CustomerProductPrice.deleteMany({
@@ -235,9 +195,9 @@ const cleanup = async () => {
 };
 
 test("customer pricing HTTP integration", async (t) => {
-  await mongoose.connect(TEST_MONGO_URI);
+  await connectTestDatabase();
 
-  assert.equal(mongoose.connection.name, "develop");
+  assertTestDatabase();
 
   t.after(async () => {
     try {
@@ -294,9 +254,7 @@ test("customer pricing HTTP integration", async (t) => {
   // PREVISUALIZACIÓN
 
   await t.test("calcula el precio minorista", async () => {
-    const response = await adminRequest(
-      `${customerPath}/price/${productAId}`,
-    );
+    const response = await adminRequest(`${customerPath}/price/${productAId}`);
 
     assert.equal(response.status, 200);
     assert.equal(response.data.finalPrice, 100);
@@ -361,35 +319,36 @@ test("customer pricing HTTP integration", async (t) => {
   });
 
   await t.test("el precio especial tiene prioridad", async () => {
-    const response = await adminRequest(
-      `${customerPath}/price/${productAId}`,
-    );
+    const response = await adminRequest(`${customerPath}/price/${productAId}`);
 
     assert.equal(response.status, 200);
     assert.equal(response.data.finalPrice, 75);
     assert.equal(response.data.source, "CUSTOMER_PRODUCT_PRICE");
   });
 
-  await t.test("actualiza el precio especial sin duplicar registros", async () => {
-    const response = await adminRequest(
-      `${customerPath}/prices/${productAId}`,
-      {
-        method: "PUT",
-        body: jsonBody({ price: 70 }),
-      },
-    );
+  await t.test(
+    "actualiza el precio especial sin duplicar registros",
+    async () => {
+      const response = await adminRequest(
+        `${customerPath}/prices/${productAId}`,
+        {
+          method: "PUT",
+          body: jsonBody({ price: 70 }),
+        },
+      );
 
-    assert.equal(response.status, 200);
-    assert.equal(response.data.price, 70);
-    assert.equal(String(response.data._id), specialPriceId);
+      assert.equal(response.status, 200);
+      assert.equal(response.data.price, 70);
+      assert.equal(String(response.data._id), specialPriceId);
 
-    const count = await CustomerProductPrice.countDocuments({
-      customer: customer._id,
-      product: products[0]._id,
-    });
+      const count = await CustomerProductPrice.countDocuments({
+        customer: customer._id,
+        product: products[0]._id,
+      });
 
-    assert.equal(count, 1);
-  });
+      assert.equal(count, 1);
+    },
+  );
 
   // LISTADO
 
@@ -414,9 +373,7 @@ test("customer pricing HTTP integration", async (t) => {
   });
 
   await t.test("deja de aplicar el precio especial desactivado", async () => {
-    const response = await adminRequest(
-      `${customerPath}/price/${productAId}`,
-    );
+    const response = await adminRequest(`${customerPath}/price/${productAId}`);
 
     assert.equal(response.status, 200);
     assert.equal(response.data.finalPrice, 100);

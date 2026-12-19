@@ -1,112 +1,72 @@
 /**
- * Script de Migración: Agregar field 'stage' a Cake.ingredients
- * 
- * Propósito: Añadir el campo 'stage' a todos los ingredientes existentes
- * con el valor por defecto "default" para mantener backward compatibility.
- * 
- * Uso: node scripts/add-stages-to-ingredients.js
- * 
- * Ejecutar desde el directorio Breskitchen-server
+ * Adds the default stage to legacy Cake.ingredients subdocuments.
+ * Dry-run is the default. To write, pass --apply --confirm-db=<database-name>.
+ * Never run this against production without a verified backup and review.
  */
-
 require("dotenv").config();
 const mongoose = require("mongoose");
 
-// Conectar a MongoDB
-const mongoURI = process.env.MONGO_URI;
+const APPLY = process.argv.includes("--apply");
+const confirmationArg = process.argv.find((arg) => arg.startsWith("--confirm-db="));
+const confirmedDatabase = confirmationArg?.split("=")[1];
 
-if (!mongoURI) {
-  console.error("❌ Error: MONGO_URI no está configurado en .env");
-  process.exit(1);
+function getMongoUri() {
+  if (process.env.MONGO_URI?.trim()) return process.env.MONGO_URI.trim();
+  const required = ["USERDATABASE", "PASSWORDDATABASE", "MONGODB_DATABASE"];
+  const missing = required.filter((key) => !process.env[key]?.trim());
+  if (missing.length) throw new Error(`Faltan variables: ${missing.join(", ")}`);
+  return `mongodb+srv://${encodeURIComponent(process.env.USERDATABASE)}:${encodeURIComponent(process.env.PASSWORDDATABASE)}@breskitchencluster.hqmk53c.mongodb.net/${encodeURIComponent(process.env.MONGODB_DATABASE)}`;
 }
 
-async function runMigration() {
+async function main() {
   try {
-    console.log("🔄 Conectando a MongoDB...");
-    await mongoose.connect(mongoURI, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
-    });
-    console.log("✅ Conectado a MongoDB");
+    await mongoose.connect(getMongoUri(), { serverSelectionTimeoutMS: 15000 });
+    const dbName = mongoose.connection.name;
+    const collection = mongoose.connection.db.collection("Cakes");
+    const filter = { ingredients: { $elemMatch: { stage: { $exists: false } } } };
+    const affected = await collection.countDocuments(filter);
+    console.log(`Base conectada: ${dbName}`);
+    console.log(`Recetas que requieren stage: ${affected}`);
 
-    // Usar la conexión directa de MongoDB para hacer bulkWrite
-    const db = mongoose.connection.db;
-    const cakesCollection = db.collection("Cakes");
-
-    console.log("🔄 Analizando documentos...");
-
-    // Contar documentos que necesitan migración
-    const docsNeedingMigration = await cakesCollection.countDocuments({
-      "ingredients.stage": { $exists: false },
-    });
-
-    console.log(`📊 Documentos a actualizar: ${docsNeedingMigration}`);
-
-    if (docsNeedingMigration === 0) {
-      console.log("✅ Ya todos los documentos tienen el campo 'stage'");
-      process.exit(0);
+    if (!APPLY) {
+      console.log("SIMULACIÓN: no se modificaron datos.");
+      console.log(`Para aplicar: node scripts/add-stages-to-ingredients.js --apply --confirm-db=${dbName}`);
+      return;
+    }
+    if (!confirmedDatabase || confirmedDatabase !== dbName) {
+      throw new Error(`Confirmación requerida: agregá --confirm-db=${dbName}. No se realizaron cambios.`);
+    }
+    if (!affected) {
+      console.log("No hay documentos pendientes.");
+      return;
     }
 
-    // Actualizar todos los documentos que no tienen 'stage'
-    console.log("🔄 Ejecutando migración...");
-    const result = await cakesCollection.updateMany(
-      { "ingredients.stage": { $exists: false } },
-      [
-        {
-          $set: {
-            ingredients: {
-              $map: {
-                input: "$ingredients",
-                as: "ing",
-                in: {
-                  ingredient: "$$ing.ingredient",
-                  quantity: "$$ing.quantity",
-                  stage: "default", // Agregar stage con valor default
-                },
-              },
+    const result = await collection.updateMany(filter, [{
+      $set: {
+        ingredients: {
+          $map: {
+            input: "$ingredients",
+            as: "ingredient",
+            in: {
+              $cond: [
+                { $eq: [{ $type: "$$ingredient.stage" }, "missing"] },
+                { $mergeObjects: ["$$ingredient", { stage: "default" }] },
+                "$$ingredient",
+              ],
             },
           },
         },
-      ]
-    );
-
-    console.log("✅ Migración completada:");
-    console.log(`   - Documentos matched: ${result.matchedCount}`);
-    console.log(`   - Documentos modificados: ${result.modifiedCount}`);
-
-    // Verificación post-migración
-    console.log("🔍 Verificando resultado...");
-    const updatedDocs = await cakesCollection
-      .find({ ingredients: { $exists: true } })
-      .limit(3)
-      .toArray();
-
-    if (updatedDocs.length > 0) {
-      console.log("📋 Muestra de documento actualizado:");
-      const firstCake = updatedDocs[0];
-      console.log(`   Nombre: ${firstCake.name || "N/A"}`);
-      if (firstCake.ingredients && firstCake.ingredients.length > 0) {
-        console.log(`   Ingredientes: ${firstCake.ingredients.length}`);
-        console.log(`   Primer ingrediente:`, {
-          ingredient: firstCake.ingredients[0].ingredient,
-          quantity: firstCake.ingredients[0].quantity,
-          stage: firstCake.ingredients[0].stage || "missing",
-        });
-      }
-    }
-
-    console.log("✅ Migración finalizada exitosamente");
-    process.exit(0);
-  } catch (error) {
-    console.error("❌ Error durante la migración:", error);
-    process.exit(1);
+      },
+    }]);
+    const remaining = await collection.countDocuments(filter);
+    console.log(`Coincidencias: ${result.matchedCount}; modificados: ${result.modifiedCount}; pendientes: ${remaining}`);
+    if (remaining) throw new Error("La verificación posterior detectó documentos pendientes.");
   } finally {
-    if (mongoose.connection.readyState !== 0) {
-      await mongoose.disconnect();
-      console.log("🔌 Desconectado de MongoDB");
-    }
+    await mongoose.disconnect().catch(() => {});
   }
 }
 
-// Ejecutar migración
-runMigration();
+main().catch((error) => {
+  console.error("Migración cancelada:", error.message);
+  process.exitCode = 1;
+});

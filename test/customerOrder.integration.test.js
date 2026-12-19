@@ -12,6 +12,10 @@ const { Category } = require("../models/category");
 const { Product } = require("../models/product");
 const { CustomerOrder } = require("../models/customerOrder");
 const { CustomerProductPrice } = require("../models/customerProductPrice");
+const {
+  connectTestDatabase,
+  assertTestDatabase,
+} = require("./helpers/testDatabase");
 
 // ============================================================
 // CONFIGURACIÓN
@@ -20,38 +24,7 @@ const { CustomerProductPrice } = require("../models/customerProductPrice");
 const TEST_RUN_ID = randomUUID();
 const TEST_PREFIX = `customer-order-test-${TEST_RUN_ID}`;
 
-const buildTestMongoUri = () => {
-  if (process.env.NODE_ENV !== "test") {
-    throw new Error("La conexión requiere NODE_ENV=test");
-  }
 
-  if (process.env.TEST_MONGO_ALLOW_EXTERNAL_DB !== "true") {
-    throw new Error("La conexión externa de tests no está habilitada");
-  }
-
-  const { USERDATABASE, PASSWORDDATABASE, MONGODB_DATABASE, JWT_SECRET } =
-    process.env;
-
-  if (!USERDATABASE || !PASSWORDDATABASE || !MONGODB_DATABASE) {
-    throw new Error("Faltan variables de conexión en .env.test");
-  }
-
-  if (!JWT_SECRET || JWT_SECRET.length < 32) {
-    throw new Error("JWT_SECRET inválido o demasiado corto");
-  }
-
-  if (MONGODB_DATABASE !== "develop") {
-    throw new Error("Los tests solamente pueden ejecutarse contra develop");
-  }
-
-  return (
-    `mongodb+srv://${encodeURIComponent(USERDATABASE)}` +
-    `:${encodeURIComponent(PASSWORDDATABASE)}` +
-    `@breskitchencluster.hqmk53c.mongodb.net/${MONGODB_DATABASE}`
-  );
-};
-
-const TEST_MONGO_URI = buildTestMongoUri();
 
 const userIds = [];
 const customerIds = [];
@@ -204,13 +177,7 @@ const jsonBody = (data) => JSON.stringify(data);
 // ============================================================
 
 const cleanup = async () => {
-  if (process.env.NODE_ENV !== "test") {
-    throw new Error("Limpieza bloqueada: NODE_ENV debe ser test");
-  }
-
-  if (mongoose.connection.name !== "develop") {
-    throw new Error("Limpieza bloqueada: la base debe ser develop");
-  }
+  assertTestDatabase();
 
   if (customerIds.length) {
     await CustomerOrder.deleteMany({
@@ -254,9 +221,9 @@ const cleanup = async () => {
 // ============================================================
 
 test("customer orders HTTP integration", async (t) => {
-  await mongoose.connect(TEST_MONGO_URI);
+  await connectTestDatabase();
 
-  assert.equal(mongoose.connection.name, "develop");
+  assertTestDatabase();
 
   t.after(async () => {
     try {

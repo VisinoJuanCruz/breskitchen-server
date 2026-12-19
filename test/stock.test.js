@@ -52,13 +52,13 @@ test("concurrencia bloquea otra operación activa", () => {
   assert.equal(stockService.canAcquireLock(balance, "op-b", now), "BUSY");
 });
 
-test("operación misma puede recuperar su bloqueo", () => {
+test("una segunda ejecución no puede apropiarse de un lock activo de la misma operación", () => {
   const now = new Date("2026-01-01T00:00:30.000Z");
   const balance = {
     processingOperationId: "op-a",
     processingExpiresAt: new Date("2026-01-01T00:01:00.000Z"),
   };
-  assert.equal(stockService.canAcquireLock(balance, "op-a", now), "SAME_OPERATION");
+  assert.equal(stockService.canAcquireLock(balance, "op-a", now), "SAME_OPERATION_BUSY");
 });
 
 test("bloqueo vencido exige reconciliación", () => {
@@ -97,4 +97,19 @@ test("payload cambia si cambia el responsable", () => {
     operationId: "op-1", lineKey: "line-a", createdBy: "actor-b",
   });
   assert.notEqual(first, second);
+});
+
+test("normalizePayload selecciona el ID según itemType normalizado", () => {
+  const normalized = stockService.normalizePayload({
+    operationId: "op-trim",
+    itemType: " INGREDIENT ",
+    ingredientId: "ingredient-id",
+    productId: "product-id",
+    delta: 1,
+    unit: "kg",
+    reason: "test",
+    createdBy: "actor",
+  });
+  assert.equal(normalized.itemType, "INGREDIENT");
+  assert.equal(normalized.itemId, "ingredient-id");
 });

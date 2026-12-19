@@ -2,6 +2,7 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 
 const { User } = require("../models/user");
+const { invalidateAuthUser } = require("../utils/authUserCache");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -92,6 +93,7 @@ const logout = async (req, res) => {
                     { _id: user._id },
                     { $inc: { authVersion: 1 } },
                 );
+                invalidateAuthUser(user._id);
             }
         } catch (error) {
             // Logout debe seguir limpiando la cookie aunque el token esté expirado o sea inválido.

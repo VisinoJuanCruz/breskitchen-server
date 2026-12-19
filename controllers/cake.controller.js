@@ -1,4 +1,8 @@
 const { Cake } = require("../models/cake");
+const { StockBalance } = require("../models/stockBalance");
+const { StockMovement } = require("../models/stockMovement");
+const { StockAdjustment } = require("../models/stockAdjustment");
+const { Product } = require("../models/product");
 const mongoose = require("mongoose");
 const cakeRepository = require("../repositories/cake.repository");
 const costService = require("../services/cost.service");
@@ -75,74 +79,228 @@ const getAllOfer = async (req, res) => {
   }
 };
 
+const UPDATEABLE_CAKE_FIELDS = new Set([
+  "name",
+  "description",
+  "category",
+  "price",
+  "discountRate",
+  "ofer",
+  "carousel",
+  "outstanding",
+  "ingredients",
+  "yieldQuantity",
+  "yieldUnit",
+  "yieldName",
+]);
+
+const VALID_STAGES = [
+  "masa",
+  "bizcochuelo",
+  "relleno",
+  "salsa",
+  "cobertura",
+  "decoracion",
+  "terminacion",
+  "otro",
+  "default",
+];
+const VALID_INGREDIENT_UNITS = ["kg", "g", "l", "ml", "unidad"];
+const VALID_YIELD_UNITS = ["unidad", "porción", "kg", "g", "docena"];
+
+const parseBoolean = (value, fieldName) => {
+  if (value === true || value === "true" || value === "1" || value === 1)
+    return true;
+  if (value === false || value === "false" || value === "0" || value === 0)
+    return false;
+  throw Object.assign(new Error(`${fieldName} debe ser booleano`), {
+    statusCode: 400,
+  });
+};
+
+const parseNonNegativeNumber = (
+  value,
+  fieldName,
+  { allowZero = true } = {},
+) => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0 || (!allowZero && parsed === 0)) {
+    throw Object.assign(new Error(`${fieldName} debe ser un número válido`), {
+      statusCode: 400,
+    });
+  }
+  return parsed;
+};
+
+const normalizeRecipeIngredients = (value) => {
+  const ingredients = parseIngredients(value);
+  if (!Array.isArray(ingredients) || ingredients.length === 0) {
+    throw Object.assign(
+      new Error("La receta debe contener al menos un ingrediente"),
+      { statusCode: 400 },
+    );
+  }
+
+  return ingredients.map((item, index) => {
+    if (!item || typeof item !== "object") {
+      throw Object.assign(
+        new Error(`Ingrediente inválido en la posición ${index + 1}`),
+        { statusCode: 400 },
+      );
+    }
+    if (!mongoose.isValidObjectId(item.ingredient)) {
+      throw Object.assign(
+        new Error(`Identificador inválido para el ingrediente ${index + 1}`),
+        { statusCode: 400 },
+      );
+    }
+    const quantity = Number(item.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw Object.assign(
+        new Error(`Cantidad inválida para el ingrediente ${index + 1}`),
+        { statusCode: 400 },
+      );
+    }
+    const stage = item.stage ?? "default";
+    if (!VALID_STAGES.includes(stage)) {
+      throw Object.assign(
+        new Error(`Etapa inválida para el ingrediente ${index + 1}`),
+        { statusCode: 400 },
+      );
+    }
+    const normalized = {
+      ingredient: item.ingredient,
+      quantity,
+      stage,
+    };
+    if (item.quantityUnit !== undefined && item.quantityUnit !== "") {
+      if (!VALID_INGREDIENT_UNITS.includes(item.quantityUnit)) {
+        throw Object.assign(
+          new Error(`Unidad inválida para el ingrediente ${index + 1}`),
+          { statusCode: 400 },
+        );
+      }
+      normalized.quantityUnit = item.quantityUnit;
+    }
+    return normalized;
+  });
+};
+
 const updateOne = async (req, res) => {
   const cakeId = req.params.id;
   let uploadedPublicId = null;
 
   try {
-    const existingCake = await Cake.findById(cakeId);
+    if (!mongoose.isValidObjectId(cakeId)) {
+      return res
+        .status(400)
+        .json({ error: "Identificador de receta inválido" });
+    }
 
-    if (!existingCake) {
-      return res.status(404).json({
-        error: "Receta no encontrada",
+    const unexpectedFields = Object.keys(req.body || {}).filter(
+      (field) => !UPDATEABLE_CAKE_FIELDS.has(field),
+    );
+    if (unexpectedFields.length) {
+      return res.status(400).json({
+        error: "La solicitud contiene campos no modificables",
+        fields: unexpectedFields,
       });
     }
 
-    const updateData = { ...req.body };
+    const existingCake = await Cake.findById(cakeId);
+    if (!existingCake) {
+      return res.status(404).json({ error: "Receta no encontrada" });
+    }
 
-    if (updateData.ingredients) {
-      updateData.ingredients = parseIngredients(updateData.ingredients);
+    const updateData = {};
+    const body = req.body || {};
+
+    for (const field of [
+      "name",
+      "description",
+      "category",
+      "yieldName",
+      "yieldUnit",
+    ]) {
+      if (body[field] !== undefined)
+        updateData[field] = String(body[field]).trim();
+    }
+
+    if (body.price !== undefined) {
+      updateData.price = parseNonNegativeNumber(body.price, "El precio", {
+        allowZero: false,
+      });
+    }
+    if (body.discountRate !== undefined) {
+      updateData.discountRate = parseNonNegativeNumber(
+        body.discountRate,
+        "El descuento",
+      );
+    }
+    for (const field of ["ofer", "carousel", "outstanding"]) {
+      if (body[field] !== undefined)
+        updateData[field] = parseBoolean(body[field], field);
+    }
+    if (body.yieldQuantity !== undefined) {
+      updateData.yieldQuantity = parseNonNegativeNumber(
+        body.yieldQuantity,
+        "El rendimiento",
+        { allowZero: false },
+      );
+    }
+    if (
+      body.yieldUnit !== undefined &&
+      !VALID_YIELD_UNITS.includes(updateData.yieldUnit)
+    ) {
+      return res.status(400).json({ error: "Unidad de rendimiento inválida" });
+    }
+    if (body.yieldUnit !== undefined && updateData.yieldUnit !== existingCake.yieldUnit) {
+      const [hasBalance, hasMovement, hasAdjustment] = await Promise.all([
+        StockBalance.exists({ itemType: "PRODUCT", product: existingCake._id }),
+        StockMovement.exists({ itemType: "PRODUCT", product: existingCake._id }),
+        StockAdjustment.exists({ itemType: "PRODUCT", product: existingCake._id }),
+      ]);
+      if (hasBalance || hasMovement || hasAdjustment) {
+        return res.status(409).json({
+          error: "No se puede cambiar la unidad de inventario de un producto con historial de stock. Se requiere una conversión explícita y auditada.",
+        });
+      }
+    }
+    if (body.ingredients !== undefined) {
+      updateData.ingredients = normalizeRecipeIngredients(body.ingredients);
 
       const previousIngredientIds = new Set(
         existingCake.ingredients.map((item) => String(item.ingredient)),
       );
-      const addedIngredientIds = updateData.ingredients
-        .map((item) => item.ingredient)
-        .filter((id) => !previousIngredientIds.has(String(id)));
+      const addedIngredientIds = [
+        ...new Set(
+          updateData.ingredients
+            .map((item) => String(item.ingredient))
+            .filter((id) => !previousIngredientIds.has(id)),
+        ),
+      ];
 
-      if (addedIngredientIds.some((id) => !mongoose.isValidObjectId(id))) {
-        return res.status(400).json({
-          error: "La receta contiene un ingrediente con identificador inválido.",
-        });
-      }
-
-      if (addedIngredientIds.length > 0) {
+      if (addedIngredientIds.length) {
         const { Ingredient } = require("../models/ingredient");
-        const uniqueAddedIds = [...new Set(addedIngredientIds.map(String))];
         const activeCount = await Ingredient.countDocuments({
-          _id: { $in: uniqueAddedIds },
+          _id: { $in: addedIngredientIds },
           isActive: { $ne: false },
         });
-
-        if (activeCount !== uniqueAddedIds.length) {
+        if (activeCount !== addedIngredientIds.length) {
           return res.status(400).json({
-            error: "No podés agregar ingredientes archivados o inexistentes a una receta.",
+            error:
+              "No podés agregar ingredientes archivados o inexistentes a una receta.",
           });
         }
       }
     }
 
-    if (updateData.price !== undefined) {
-      updateData.price = Number(updateData.price);
-    }
-
-    if (updateData.discountRate !== undefined) {
-      updateData.discountRate =
-        updateData.discountRate === "" ||
-        updateData.discountRate === "undefined"
-          ? 0
-          : Number(updateData.discountRate);
-    }
-
-    // Subir una nueva imagen solamente si se recibió un archivo.
     if (req.file) {
       const uploadResult = await cloudinaryService.uploadImage(
         req.file.buffer,
         "breskitchen/cakes",
       );
-
       uploadedPublicId = uploadResult.public_id;
-
       updateData.image = uploadResult.secure_url;
       updateData.imagePublicId = uploadResult.public_id;
     }
@@ -153,17 +311,9 @@ const updateOne = async (req, res) => {
     });
 
     if (!updatedCake) {
-      // La receta pudo desaparecer antes de completar la actualización.
-      if (uploadedPublicId) {
-        await cloudinaryService.deleteImage(uploadedPublicId);
-      }
-
-      return res.status(404).json({
-        error: "Receta no encontrada",
-      });
+      return res.status(404).json({ error: "Receta no encontrada" });
     }
 
-    // Eliminar la imagen anterior solo después de guardar la nueva URL.
     if (req.file && existingCake.imagePublicId) {
       try {
         await cloudinaryService.deleteImage(existingCake.imagePublicId);
@@ -175,11 +325,10 @@ const updateOne = async (req, res) => {
       }
     }
 
+    uploadedPublicId = null;
     return res.json(updatedCake);
   } catch (error) {
     console.error("Error al actualizar la receta:", error);
-
-    // Si falló la actualización, limpiar la imagen nueva que quedó sin usar.
     if (uploadedPublicId) {
       try {
         await cloudinaryService.deleteImage(uploadedPublicId);
@@ -190,9 +339,8 @@ const updateOne = async (req, res) => {
         );
       }
     }
-
-    return res.status(500).json({
-      error: "Error al actualizar la receta",
+    return res.status(error.statusCode || 500).json({
+      error: error.statusCode ? error.message : "Error al actualizar la receta",
     });
   }
 };
@@ -225,95 +373,141 @@ const deleteOne = async (req, res) => {
   const cakeId = req.params.id;
 
   try {
-    const deletedCake = await Cake.findByIdAndDelete(cakeId);
+    const existingCake = await Cake.findById(cakeId);
+    if (!existingCake) {
+      return res.status(404).json({ error: "Receta no encontrada" });
+    }
 
+    const [hasBalance, hasMovement, hasAdjustment, catalogProduct] = await Promise.all([
+      StockBalance.exists({ itemType: "PRODUCT", product: existingCake._id }),
+      StockMovement.exists({ itemType: "PRODUCT", product: existingCake._id }),
+      StockAdjustment.exists({ itemType: "PRODUCT", product: existingCake._id }),
+      Product.exists({ _id: existingCake._id }),
+    ]);
+    if (hasBalance || hasMovement || hasAdjustment || catalogProduct) {
+      return res.status(409).json({
+        error: "No se puede eliminar esta receta porque está vinculada al inventario o al catálogo. Conservá el registro histórico.",
+      });
+    }
+
+    const deletedCake = await Cake.findByIdAndDelete(cakeId);
     if (!deletedCake) {
       return res.status(404).json({ error: "Receta no encontrada" });
     }
 
-    res.json({ message: "Receta eliminada con éxito" });
+    if (deletedCake.imagePublicId) {
+      try {
+        await cloudinaryService.deleteImage(deletedCake.imagePublicId);
+      } catch (cloudinaryError) {
+        // La receta ya fue eliminada. No se revierte la respuesta por una falla externa;
+        // el publicId queda disponible en logs para limpieza manual posterior.
+        console.error(
+          "Receta eliminada, pero falló la limpieza de Cloudinary:",
+          {
+            cakeId,
+            publicId: deletedCake.imagePublicId,
+            message: cloudinaryError.message,
+          },
+        );
+      }
+    }
+
+    return res.json({ message: "Receta eliminada con éxito" });
   } catch (error) {
     console.error("Error al eliminar la receta", error);
-    res.status(500).json({ error: "Error al eliminar la receta" });
+    return res.status(500).json({ error: "Error al eliminar la receta" });
   }
 };
 const createOne = async (req, res) => {
+  let uploadedPublicId = null;
   try {
     const cake = req.body;
-
     if (!req.file) {
+      return res.status(400).json({ error: "La imagen es obligatoria" });
+    }
+
+    const recipeIngredients = normalizeRecipeIngredients(cake.ingredients);
+    const ingredientIds = [
+      ...new Set(recipeIngredients.map((item) => String(item.ingredient))),
+    ];
+    const activeIngredientsCount =
+      await require("../models/ingredient").Ingredient.countDocuments({
+        _id: { $in: ingredientIds },
+        isActive: { $ne: false },
+      });
+    if (activeIngredientsCount !== ingredientIds.length) {
       return res.status(400).json({
-        error: "La imagen es obligatoria",
+        error:
+          "La receta contiene ingredientes archivados o inexistentes. Reactivalos antes de crear la receta.",
       });
     }
 
-    const recipeIngredients = parseIngredients(cake.ingredients);
-    const ingredientIds = recipeIngredients.map((item) => item.ingredient);
-
-    if (ingredientIds.some((id) => !mongoose.isValidObjectId(id))) {
-      return res.status(400).json({
-        error: "La receta contiene un ingrediente con identificador inválido.",
-      });
-    }
-
-    const activeIngredientsCount = await require("../models/ingredient").Ingredient.countDocuments({
-      _id: { $in: ingredientIds },
-      isActive: { $ne: false },
-    });
-
-    if (activeIngredientsCount !== new Set(ingredientIds.map(String)).size) {
-      return res.status(400).json({
-        error: "La receta contiene ingredientes archivados o inexistentes. Reactivalos antes de crear la receta.",
-      });
+    const yieldUnit = cake.yieldUnit ?? "unidad";
+    if (!VALID_YIELD_UNITS.includes(yieldUnit)) {
+      return res.status(400).json({ error: "Unidad de rendimiento inválida" });
     }
 
     const uploadResult = await cloudinaryService.uploadImage(
       req.file.buffer,
       "breskitchen/cakes",
     );
+    uploadedPublicId = uploadResult.public_id;
 
     const createdCake = await Cake.create({
       name: cake.name,
       description: cake.description,
-      price: cake.price,
+      price: parseNonNegativeNumber(cake.price, "El precio", {
+        allowZero: false,
+      }),
       discountRate:
         cake.discountRate === undefined ||
         cake.discountRate === null ||
-        cake.discountRate === "" ||
-        cake.discountRate === "undefined"
+        cake.discountRate === ""
           ? 0
-          : Number(cake.discountRate),
-      ofer: cake.ofer ?? false,
-
+          : parseNonNegativeNumber(cake.discountRate, "El descuento"),
+      ofer: cake.ofer === undefined ? false : parseBoolean(cake.ofer, "ofer"),
       image: uploadResult.secure_url,
       imagePublicId: uploadResult.public_id,
-
       category: cake.category,
-      carousel: cake.carousel ?? false,
-      outstanding: cake.outstanding ?? false,
-
-      ingredients: recipeIngredients.map((ingredient) => ({
-        ingredient: ingredient.ingredient,
-        quantity: Number(ingredient.quantity),
-        stage: ingredient.stage ?? "default",
-      })),
-
-      yieldQuantity: cake.yieldQuantity ?? 1,
-      yieldUnit: cake.yieldUnit ?? "unidad",
+      carousel:
+        cake.carousel === undefined
+          ? false
+          : parseBoolean(cake.carousel, "carousel"),
+      outstanding:
+        cake.outstanding === undefined
+          ? false
+          : parseBoolean(cake.outstanding, "outstanding"),
+      ingredients: recipeIngredients,
+      yieldQuantity:
+        cake.yieldQuantity === undefined
+          ? 1
+          : parseNonNegativeNumber(cake.yieldQuantity, "El rendimiento", {
+              allowZero: false,
+            }),
+      yieldUnit,
       yieldName: cake.yieldName ?? "",
     });
 
-    console.log("Receta creada:", createdCake);
-
-    res.status(201).json(createdCake);
+    uploadedPublicId = null;
+    return res.status(201).json(createdCake);
   } catch (error) {
     console.error("Error al crear la receta:", error);
-
-    res.status(500).json({
-      error: "Error al crear la receta",
+    if (uploadedPublicId) {
+      try {
+        await cloudinaryService.deleteImage(uploadedPublicId);
+      } catch (cleanupError) {
+        console.error(
+          "No se pudo limpiar la imagen de la receta fallida:",
+          cleanupError,
+        );
+      }
+    }
+    return res.status(error.statusCode || 500).json({
+      error: error.statusCode ? error.message : "Error al crear la receta",
     });
   }
 };
+
 const updateOnePrice = async (req, res) => {
   const cakeId = req.params.id;
   const newPrice = req.body.price;

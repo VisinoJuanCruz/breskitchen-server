@@ -2,6 +2,9 @@ const mongoose = require("mongoose");
 const cloudinaryService = require("../services/cloudinary.service");
 const { Category } = require("../models/category");
 const { Product } = require("../models/product");
+const { StockBalance } = require("../models/stockBalance");
+const { StockMovement } = require("../models/stockMovement");
+const { StockAdjustment } = require("../models/stockAdjustment");
 
 const PUBLIC_PRODUCT_FIELDS = [
   "name",
@@ -15,6 +18,8 @@ const PUBLIC_PRODUCT_FIELDS = [
   "imagePublicId",
   "carousel",
   "outstanding",
+  "inventoryUnit",
+  "minStock",
 ];
 // Los datos de imagen solamente se modifican mediante archivos,
 // nunca mediante URLs enviadas directamente desde el frontend.
@@ -288,7 +293,7 @@ const listProducts = async (req, res) => {
     }
 
     const products = await Product.find(filter)
-      .select("-wholesalePrice")
+      .select("name description category price discountRate ofer image carousel outstanding")
       .populate({
         path: "category",
         select: "name slug",
@@ -390,7 +395,7 @@ const createProduct = async (req, res) => {
       });
     }
 
-    for (const field of ["price", "wholesalePrice"]) {
+    for (const field of ["price", "wholesalePrice", "minStock"]) {
       if (data[field] !== undefined) {
         data[field] = Number(data[field]);
         if (!Number.isFinite(data[field]) || data[field] < 0) {
@@ -428,6 +433,10 @@ const createProduct = async (req, res) => {
 
         data[field] = parsed;
       }
+    }
+
+    if (data.inventoryUnit !== undefined && !["unidad", "porción", "kg", "g", "docena"].includes(data.inventoryUnit)) {
+      return res.status(400).json({ error: "Unidad de inventario inválida" });
     }
 
     // Subir imagen a Cloudinary.
@@ -501,7 +510,7 @@ const updateProduct = async (req, res) => {
       }
     }
 
-    for (const field of ["price", "wholesalePrice"]) {
+    for (const field of ["price", "wholesalePrice", "minStock"]) {
       if (update[field] !== undefined) {
         update[field] = Number(update[field]);
         if (!Number.isFinite(update[field]) || update[field] < 0) {
@@ -540,6 +549,26 @@ const updateProduct = async (req, res) => {
         }
 
         update[field] = parsed;
+      }
+    }
+
+    if (update.inventoryUnit !== undefined) {
+      if (!["unidad", "porción", "kg", "g", "docena"].includes(update.inventoryUnit)) {
+        return res.status(400).json({ error: "Unidad de inventario inválida" });
+      }
+      if (update.inventoryUnit !== (product.inventoryUnit || "unidad")) {
+        const legacyIds = [product._id, product.legacyCakeId].filter(Boolean);
+        const [balanceExists, movementExists, adjustmentExists] = await Promise.all([
+          StockBalance.exists({ itemType: "PRODUCT", product: { $in: legacyIds } }),
+          StockMovement.exists({ itemType: "PRODUCT", product: { $in: legacyIds } }),
+          StockAdjustment.exists({ itemType: "PRODUCT", product: { $in: legacyIds } }),
+        ]);
+        if (balanceExists || movementExists || adjustmentExists) {
+          return res.status(409).json({
+            error: "No se puede cambiar la unidad de inventario porque el producto ya tiene historial de stock.",
+            code: "PRODUCT_INVENTORY_UNIT_LOCKED",
+          });
+        }
       }
     }
 
@@ -664,6 +693,24 @@ const updateProductStatus = async (req, res) => {
   }
 };
 
+
+const updateProductMinStock = async (req, res) => {
+  if (!validateObjectId(req.params.id)) return res.status(400).json({ error: "ID de producto inválido" });
+  const minStock = Number(req.body.minStock);
+  if (!Number.isFinite(minStock) || minStock < 0) {
+    return res.status(400).json({ error: "El stock mínimo debe ser un número mayor o igual a cero" });
+  }
+  try {
+    const product = await Product.findByIdAndUpdate(
+      req.params.id, { $set: { minStock } }, { new: true, runValidators: true },
+    );
+    if (!product) return res.status(404).json({ error: "Producto no encontrado" });
+    return res.json(product);
+  } catch (error) {
+    return res.status(400).json({ error: error.message || "No se pudo actualizar el stock mínimo" });
+  }
+};
+
 module.exports = {
   listCategories,
   listCategoriesAdmin,
@@ -676,4 +723,5 @@ module.exports = {
   createProduct,
   updateProduct,
   updateProductStatus,
+  updateProductMinStock,
 };

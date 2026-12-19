@@ -69,6 +69,7 @@ router.put(
   upload.single("image"),
   productsController.updateProduct,
 );
+router.put("/products/:id/min-stock", ...admin, productsController.updateProductMinStock);
 router.patch(
   "/products/:id/status",
   ...admin,
@@ -82,6 +83,7 @@ router.patch(
 // ======================================================
 
 router.get("/recipes", ...admin, recipesController.listRecipes);
+router.get("/recipes/:id", ...admin, recipesController.getRecipe);
 
 router.post("/recipes", ...admin, recipesController.createRecipe);
 

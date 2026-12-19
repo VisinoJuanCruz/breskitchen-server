@@ -5,18 +5,21 @@
   "main": "index.js",
   "scripts": {
     "dev": "nodemon index.js",
-    "test": "node --test test/*.test.js",
+    "test": "npm run test:unit",
     "test:unit": "node --test test/auth.authorization.test.js test/stock.test.js test/customerOrder.service.test.js test/customerPricing.service.test.js",
-    "test:integration": "NODE_ENV=test TEST_MONGO_REQUIRED=1 TEST_MONGO_ALLOW_EXTERNAL_DB=true node --test test/stock.integration.test.js",
-    "test:customer-orders": "DOTENV_CONFIG_PATH=.env.test NODE_ENV=test TEST_MONGO_ALLOW_EXTERNAL_DB=true node -r dotenv/config --test --test-reporter=spec test/customerOrder.integration.test.js",
-    "test:customer-pricing": "DOTENV_CONFIG_PATH=.env.test NODE_ENV=test TEST_MONGO_ALLOW_EXTERNAL_DB=true node -r dotenv/config --test --test-reporter=spec test/customerPricing.integration.test.js",
-"test:customer-pricing:unit": "node --test test/customerPricing.service.test.js",
+    "test:integration": "DOTENV_CONFIG_PATH=.env.test NODE_ENV=test node -r dotenv/config --test test/stock.integration.test.js",
+    "test:customer-orders": "DOTENV_CONFIG_PATH=.env.test NODE_ENV=test node -r dotenv/config --test --test-reporter=spec test/customerOrder.integration.test.js",
+    "test:customer-pricing": "DOTENV_CONFIG_PATH=.env.test NODE_ENV=test node -r dotenv/config --test --test-reporter=spec test/customerPricing.integration.test.js",
+    "test:customer-pricing:unit": "node --test test/customerPricing.service.test.js",
     "start": "node index.js",
     "migrate:roles": "node scripts/migrate-owner-and-roles.js",
     "migrate:roles:apply": "node scripts/migrate-owner-and-roles.js --apply",
     "migrate:catalog": "node scripts/migrate-cakes-to-catalog.js",
-    "migrate:catalog:apply": "node scripts/migrate-cakes-to-catalog.js --apply"
-    
+    "migrate:catalog:apply": "node scripts/migrate-cakes-to-catalog.js --apply",
+    "migrate:stock-product-refs": "node scripts/migrate-stock-product-refs.js",
+    "migrate:stock-product-refs:apply": "node scripts/migrate-stock-product-refs.js --apply",
+    "migrate:stages": "node scripts/add-stages-to-ingredients.js",
+    "migrate:price": "node scripts/migrate-price-to-unit-price.js"
   },
   "author": "Visino Juan Cruz",
   "license": "ISC",

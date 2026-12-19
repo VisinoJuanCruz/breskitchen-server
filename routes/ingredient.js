@@ -3,6 +3,7 @@ const {
   getAll,
   createOne,
   updateOne,
+  updateMinStock,
   updateOnePrice,
   updateOneName,
   archiveOne,
@@ -25,6 +26,8 @@ const requireAdmin = requireRole("ADMIN");
 
 router.get("/", authMiddleware, requireAdmin, getAll);
 router.post("/", authMiddleware, requireAdmin, createIngredientValidators, handleValidationErrors, createOne);
+
+router.put("/:id/min-stock", authMiddleware, requireAdmin, updateMinStock);
 
 router.get("/:id/price-history", authMiddleware, requireAdmin, getPriceHistory);
 router.patch("/:id/archive", authMiddleware, requireAdmin, archiveOne);

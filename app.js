@@ -2,6 +2,7 @@
 const express = require("express");
 const cors = require("cors");
 const cookieParser = require("cookie-parser");
+const performanceMiddleware = require("./middleware/performance");
 
 const ingredientRoutes = require("./routes/ingredient");
 const cakeRoutes = require("./routes/cake");
@@ -10,6 +11,7 @@ const stockRoutes = require("./routes/stock");
 const catalogRoutes = require("./routes/catalog");
 const customerRoutes = require("./routes/customers");
 const customerOrderRoutes = require("./routes/customerOrders");
+const productionRoutes = require("./routes/production");
 
 const app = express();
 
@@ -25,6 +27,7 @@ const allowedOrigins = new Set(
 );
 
 app.disable("x-powered-by");
+app.use(performanceMiddleware);
 
 app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -72,7 +75,6 @@ app.use((req, res, next) => {
 
     next();
 });
-
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use(cookieParser());
@@ -85,5 +87,6 @@ app.use("/api/stock", stockRoutes);
 app.use("/api/catalog", catalogRoutes);
 app.use("/api/customers", customerRoutes);
 app.use("/api/customer-orders", customerOrderRoutes);
+app.use("/api/production", productionRoutes);
 
 module.exports = app;

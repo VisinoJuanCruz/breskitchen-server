@@ -9,6 +9,13 @@ const ingredientSchema = new Schema(
       enum: ["kg", "g", "l", "ml", "unidad"],
       default: "kg",
     },
+    category: {
+      type: String,
+      enum: ["RAW_MATERIAL", "PACKAGING", "CLEANING", "OTHER"],
+      default: "RAW_MATERIAL",
+      index: true,
+    },
+    canBeUsedInRecipes: { type: Boolean, default: true, index: true },
     // Campo legado derivado de StockBalance. No editar ni usar para validar operaciones.
     stock: { type: Number, default: 0 },
     stockInitializationStatus: {
@@ -16,7 +23,7 @@ const ingredientSchema = new Schema(
       enum: ["NOT_REQUIRED", "PENDING", "CONFIRMED", "FAILED"],
       default: "NOT_REQUIRED",
     },
-    minStock: { type: Number, default: 0 },
+    minStock: { type: Number, default: 0, min: 0 },
     unitPrice: { type: Number, default: 0 },
     defaultBrand: { type: String, default: "" },
     defaultSupplier: { type: String, default: "" },
@@ -28,6 +35,9 @@ const ingredientSchema = new Schema(
   },
   { timestamps: true },
 );
+
+ingredientSchema.index({ isActive: 1, name: 1 });
+ingredientSchema.index({ isActive: 1, canBeUsedInRecipes: 1, name: 1 });
 
 const Ingredient = mongoose.model("Ingredient", ingredientSchema, "Ingredients");
 

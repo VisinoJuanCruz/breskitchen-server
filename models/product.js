@@ -15,6 +15,9 @@ const productSchema = new mongoose.Schema(
     carousel: { type: Boolean, default: false },
     outstanding: { type: Boolean, default: false },
     isActive: { type: Boolean, default: true, index: true },
+    minStock: { type: Number, default: 0, min: 0 },
+    // Unidad canónica para controlar el stock de productos terminados.
+    inventoryUnit: { type: String, enum: ["unidad", "porción", "kg", "g", "docena"], default: "unidad", required: true },
     // Permite rastrear el Cake de origen durante la transición.
     legacyCakeId: { type: mongoose.Schema.Types.ObjectId, default: undefined, unique: true, sparse: true },
   },
@@ -22,5 +25,6 @@ const productSchema = new mongoose.Schema(
 );
 
 productSchema.index({ name: 1 });
+productSchema.index({ isActive: 1, name: 1 });
 const Product = mongoose.model("Product", productSchema, "Products");
 module.exports = { Product };

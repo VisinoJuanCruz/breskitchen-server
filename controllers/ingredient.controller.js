@@ -1,9 +1,15 @@
 const mongoose = require("mongoose");
 const VALID_UNITS = ["kg", "g", "l", "ml", "unidad"];
+const VALID_CATEGORIES = ["RAW_MATERIAL", "PACKAGING", "CLEANING", "OTHER"];
 
 const { Ingredient } = require("../models/ingredient");
 const { IngredientPriceHistory } = require("../models/ingredientPriceHistory");
 const { Cake } = require("../models/cake");
+const { StockBalance } = require("../models/stockBalance");
+const { StockMovement } = require("../models/stockMovement");
+const { StockAdjustment } = require("../models/stockAdjustment");
+const { RecipeVersion } = require("../models/recipeVersion");
+const { ProductRecipe } = require("../models/productRecipe");
 const recipeImpactService = require("../services/recipeImpact.service");
 const stockService = require("../services/stock.service");
 
@@ -11,6 +17,7 @@ const getAll = async (req, res) => {
   try {
     const includeArchived = req.query.includeArchived === "true";
     const filter = includeArchived ? {} : { isActive: { $ne: false } };
+    if (req.query.forRecipes === "true") filter.canBeUsedInRecipes = { $ne: false };
     const ingredients = await Ingredient.find(filter).sort({ name: 1 });
     res.status(200).json(ingredients);
   } catch (error) {
@@ -32,11 +39,29 @@ const createOne = async (req, res) => {
       error.statusCode = 400;
       throw error;
     }
+    const minStock = Number(data.minStock ?? 0);
+    if (!Number.isFinite(minStock) || minStock < 0) {
+      const error = new Error("El stock mínimo debe ser un número mayor o igual a cero");
+      error.statusCode = 400;
+      throw error;
+    }
+    if (data.category !== undefined && !VALID_CATEGORIES.includes(data.category)) {
+      const error = new Error("Categoría de ingrediente inválida");
+      error.statusCode = 400;
+      throw error;
+    }
+    if (data.canBeUsedInRecipes !== undefined && typeof data.canBeUsedInRecipes !== "boolean") {
+      const error = new Error("canBeUsedInRecipes debe ser booleano");
+      error.statusCode = 400;
+      throw error;
+    }
 
     createdIngredient = await Ingredient.create({
       name: data.name,
       unit: data.unit ?? "kg",
-      minStock: data.minStock ?? 0,
+      minStock,
+      category: data.category ?? "RAW_MATERIAL",
+      canBeUsedInRecipes: data.canBeUsedInRecipes ?? true,
       unitPrice: data.unitPrice ?? 0,
       defaultBrand: data.defaultBrand ?? "",
       defaultSupplier: data.defaultSupplier ?? "",
@@ -51,7 +76,7 @@ const createOne = async (req, res) => {
         operationId: data.stockOperationId || `initial-ingredient-${createdIngredient._id}`,
         lineKey: `initial-ingredient-${createdIngredient._id}`,
         itemType: "INGREDIENT",
-        itemId: createdIngredient._id,
+        ingredientId: createdIngredient._id,
         delta: initialStock,
         unit: createdIngredient.unit,
         reason: "Carga inicial de stock al crear el ingrediente",
@@ -88,6 +113,21 @@ const updateOne = async (req, res) => {
       }
 
       const newUnit = req.body.unit ?? ingredient.unit;
+      if (req.body.category !== undefined && !VALID_CATEGORIES.includes(req.body.category)) {
+        const error = new Error("Categoría de ingrediente inválida");
+        error.statusCode = 400;
+        throw error;
+      }
+      if (req.body.canBeUsedInRecipes !== undefined && typeof req.body.canBeUsedInRecipes !== "boolean") {
+        const error = new Error("canBeUsedInRecipes debe ser booleano");
+        error.statusCode = 400;
+        throw error;
+      }
+      if (req.body.minStock !== undefined && (!Number.isFinite(Number(req.body.minStock)) || Number(req.body.minStock) < 0)) {
+        const error = new Error("El stock mínimo debe ser un número mayor o igual a cero");
+        error.statusCode = 400;
+        throw error;
+      }
       if (!VALID_UNITS.includes(newUnit)) {
         const error = new Error("Unidad de medida inválida");
         error.statusCode = 400;
@@ -95,14 +135,24 @@ const updateOne = async (req, res) => {
       }
 
       if (newUnit !== ingredient.unit) {
-        await Cake.updateMany(
-          { "ingredients.ingredient": ingredient._id },
-          { $set: { "ingredients.$[item].quantityUnit": newUnit } },
-          {
-            arrayFilters: [{ "item.ingredient": ingredient._id }],
-            session,
-          },
-        );
+        const [balance, movement, adjustment, legacyRecipe, versionedRecipe, additionalMapping] = await Promise.all([
+          StockBalance.exists({ itemType: "INGREDIENT", ingredient: ingredient._id }).session(session),
+          StockMovement.exists({ itemType: "INGREDIENT", ingredient: ingredient._id }).session(session),
+          StockAdjustment.exists({ itemType: "INGREDIENT", ingredient: ingredient._id }).session(session),
+          Cake.exists({ "ingredients.ingredient": ingredient._id }).session(session),
+          RecipeVersion.exists({ "ingredients.ingredient": ingredient._id }).session(session),
+          ProductRecipe.exists({ "additionalIngredients.ingredient": ingredient._id }).session(session),
+        ]);
+        if (balance || movement || adjustment || legacyRecipe || versionedRecipe || additionalMapping) {
+          const error = new Error(
+            "No se puede cambiar la unidad de un ingrediente con historial de inventario o recetas asociadas. Se requiere una conversión explícita y auditada.",
+          );
+          error.statusCode = 409;
+          error.code = "INGREDIENT_UNIT_CHANGE_REQUIRES_MIGRATION";
+          throw error;
+        }
+        // Las unidades originales de las recetas se conservan. production.service
+        // convierte esas cantidades a la unidad canónica actual del ingrediente.
       }
 
       const previousPrice = Number(ingredient.unitPrice ?? 0);
@@ -136,6 +186,8 @@ const updateOne = async (req, res) => {
       if (req.body.defaultBrand !== undefined) ingredient.defaultBrand = req.body.defaultBrand;
       if (req.body.defaultSupplier !== undefined) ingredient.defaultSupplier = req.body.defaultSupplier;
       if (req.body.note !== undefined) ingredient.note = req.body.note;
+      if (req.body.category !== undefined) ingredient.category = req.body.category;
+      if (req.body.canBeUsedInRecipes !== undefined) ingredient.canBeUsedInRecipes = req.body.canBeUsedInRecipes;
 
       await ingredient.save({ session });
       updatedIngredient = ingredient;
@@ -149,6 +201,23 @@ const updateOne = async (req, res) => {
     });
   } finally {
     await session.endSession();
+  }
+};
+
+
+const updateMinStock = async (req, res) => {
+  try {
+    const minStock = Number(req.body.minStock);
+    if (!Number.isFinite(minStock) || minStock < 0) {
+      return res.status(400).json({ error: "El stock mínimo debe ser un número mayor o igual a cero" });
+    }
+    const ingredient = await Ingredient.findByIdAndUpdate(
+      req.params.id, { $set: { minStock } }, { new: true, runValidators: true },
+    );
+    if (!ingredient) return res.status(404).json({ error: "Ingrediente no encontrado" });
+    return res.json(ingredient);
+  } catch (error) {
+    return res.status(400).json({ error: error.message || "No se pudo actualizar el stock mínimo" });
   }
 };
 
@@ -302,9 +371,19 @@ const deleteOne = async (req, res) => {
       });
     }
 
-    const hasPriceHistory = await IngredientPriceHistory.exists({
-      ingredient: ingredient._id,
-    });
+    const [hasPriceHistory, hasBalance, hasMovement, hasAdjustment] = await Promise.all([
+      IngredientPriceHistory.exists({ ingredient: ingredient._id }),
+      StockBalance.exists({ itemType: "INGREDIENT", ingredient: ingredient._id }),
+      StockMovement.exists({ itemType: "INGREDIENT", ingredient: ingredient._id }),
+      StockAdjustment.exists({ itemType: "INGREDIENT", ingredient: ingredient._id }),
+    ]);
+
+    if (hasBalance || hasMovement || hasAdjustment) {
+      return res.status(409).json({
+        error: "Este ingrediente tiene historial de inventario. Archivarlo conserva los saldos y movimientos históricos.",
+        recipes: [],
+      });
+    }
 
     if (hasPriceHistory) {
       return res.status(409).json({
@@ -325,6 +404,7 @@ module.exports = {
   getAll,
   createOne,
   updateOne,
+  updateMinStock,
   updateOnePrice,
   updateOneName,
   archiveOne,

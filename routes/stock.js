@@ -15,6 +15,7 @@ const {
   getBalances,
   getBalance,
   getMovements,
+  getAlerts,
 } = require("../controllers/stock.controller");
 
 const router = express.Router();
@@ -40,6 +41,7 @@ router.post(
 
 router.get("/adjustments", authMiddleware, requireAdmin, getAdjustments);
 router.get("/balances", authMiddleware, requireAdmin, getBalances);
+router.get("/alerts", authMiddleware, requireAdmin, getAlerts);
 router.get(
   "/balances/:itemType/:itemId",
   authMiddleware,

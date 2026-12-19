@@ -2,16 +2,17 @@
 require("dotenv").config();
 
 const mongoose = require("mongoose");
+const mongoosePerformancePlugin = require("./utils/mongoosePerformance");
+mongoose.plugin(mongoosePerformancePlugin);
 const app = require("./app");
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = process.env.PORT === undefined ? 3000 : Number(process.env.PORT);
 
 const validateEnvironment = () => {
-    const requiredVariables = [
-        "USERDATABASE",
-        "PASSWORDDATABASE",
-        "JWT_SECRET"
-    ];
+    const requiredVariables = ["JWT_SECRET"];
+    if (!process.env.MONGODB_URI?.trim()) {
+        requiredVariables.push("USERDATABASE", "PASSWORDDATABASE", "MONGODB_DATABASE");
+    }
 
     const missingVariables = requiredVariables.filter(
         (variable) => !process.env[variable]?.trim()
@@ -42,14 +43,25 @@ const startServer = async () => {
     validateEnvironment();
 
     try {
-        const MONGODB_URI =
+        const mongoUri = process.env.MONGODB_URI?.trim() ||
             `mongodb+srv://${encodeURIComponent(process.env.USERDATABASE)}:${encodeURIComponent(process.env.PASSWORDDATABASE)}` +
-            `@breskitchencluster.hqmk53c.mongodb.net/${process.env.MONGODB_DATABASE}`;
+            `@breskitchencluster.hqmk53c.mongodb.net/${encodeURIComponent(process.env.MONGODB_DATABASE)}`;
 
-        await mongoose.connect(MONGODB_URI);
+        const isLocalMongo = /^mongodb:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(mongoUri);
+        const autoIndex = process.env.MONGODB_AUTO_INDEX === "true" ||
+            (process.env.MONGODB_AUTO_INDEX !== "false" && isLocalMongo);
 
-        console.log("Connected to MongoDB");
+        await mongoose.connect(mongoUri, {
+            maxPoolSize: Number(process.env.MONGODB_MAX_POOL_SIZE) || 20,
+            minPoolSize: Number(process.env.MONGODB_MIN_POOL_SIZE) || 1,
+            maxIdleTimeMS: 30000,
+            serverSelectionTimeoutMS: 8000,
+            socketTimeoutMS: 45000,
+            autoIndex,
+        });
 
+        console.log(`Connected to MongoDB (${mongoose.connection.host}/${mongoose.connection.name})`);
+      
         app.listen(PORT, () => {
             console.log(`Servidor escuchando en el puerto ${PORT}`);
         });

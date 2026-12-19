@@ -53,7 +53,10 @@ const getAdjustments = async (req, res) => {
     if (req.query.status) filter.status = req.query.status;
     const adjustments = await StockAdjustment.find(filter)
       .sort({ createdAt: -1 })
-      .limit(200);
+      .limit(Math.min(Math.max(Number(req.query.limit) || 50, 1), 100))
+      .populate("ingredient", "name unit")
+      .populate("product", "name inventoryUnit")
+      .lean();
     return res.json(adjustments);
   } catch (error) {
     return res.status(500).json({ error: "Error al consultar ajustes" });
@@ -66,7 +69,12 @@ const getBalances = async (req, res) => {
     if (["INGREDIENT", "PRODUCT"].includes(req.query.itemType)) {
       filter.itemType = req.query.itemType;
     }
-    const balances = await StockBalance.find(filter).sort({ updatedAt: -1 });
+    const balances = await StockBalance.find(filter)
+      .sort({ updatedAt: -1 })
+      .limit(1000)
+      .populate("ingredient", "name unit isActive")
+      .populate("product", "name inventoryUnit isActive")
+      .lean();
     return res.json(balances);
   } catch (error) {
     return res.status(500).json({ error: "Error al consultar saldos" });
@@ -87,7 +95,10 @@ const getBalance = async (req, res) => {
       ? { itemType, ingredient: itemId }
       : { itemType, product: itemId };
 
-    const balance = await StockBalance.findOne(filter);
+    const balance = await StockBalance.findOne(filter)
+      .populate("ingredient", "name unit isActive")
+      .populate("product", "name inventoryUnit isActive")
+      .lean();
     return res.json(balance || null);
   } catch (error) {
     return res.status(500).json({ error: "Error al consultar el saldo" });
@@ -104,10 +115,65 @@ const getMovements = async (req, res) => {
 
     const movements = await StockMovement.find(filter)
       .sort({ effectiveAt: -1, createdAt: -1 })
-      .limit(500);
+      .limit(Math.min(Math.max(Number(req.query.limit) || 100, 1), 200))
+      .populate("ingredient", "name unit")
+      .populate("product", "name inventoryUnit")
+      .populate("createdBy", "username")
+      .lean();
     return res.json(movements);
   } catch (error) {
     return res.status(500).json({ error: "Error al consultar movimientos" });
+  }
+};
+
+
+const getAlerts = async (req, res) => {
+  try {
+    const { Ingredient } = require("../models/ingredient");
+    const { Product } = require("../models/product");
+    const [ingredients, products] = await Promise.all([
+      Ingredient.find({ isActive: { $ne: false }, minStock: { $gt: 0 } }).select("name unit minStock category").lean(),
+      Product.find({ isActive: { $ne: false }, minStock: { $gt: 0 } }).select("name inventoryUnit minStock").lean(),
+    ]);
+    const balanceConditions = [];
+    if (ingredients.length) {
+      balanceConditions.push({ itemType: "INGREDIENT", ingredient: { $in: ingredients.map(item => item._id) } });
+    }
+    if (products.length) {
+      balanceConditions.push({ itemType: "PRODUCT", product: { $in: products.map(item => item._id) } });
+    }
+    const balances = balanceConditions.length
+      ? await StockBalance.find({ $or: balanceConditions }).select("itemType ingredient product quantity unit").lean()
+      : [];
+    const balanceByKey = new Map();
+    for (const balance of balances) {
+      const id = balance.itemType === "INGREDIENT" ? balance.ingredient : balance.product;
+      if (id) balanceByKey.set(`${balance.itemType}:${String(id)}`, balance);
+    }
+    const alerts = [];
+    for (const item of ingredients) {
+      const balance = balanceByKey.get(`INGREDIENT:${String(item._id)}`);
+      const quantity = Number(balance?.quantity || 0);
+      if (quantity <= Number(item.minStock)) alerts.push({
+        itemType: "INGREDIENT", itemId: item._id, name: item.name,
+        category: item.category || "RAW_MATERIAL", quantity, minStock: item.minStock,
+        unit: item.unit, missingBalance: !balance,
+      });
+    }
+    for (const item of products) {
+      const balance = balanceByKey.get(`PRODUCT:${String(item._id)}`);
+      const quantity = Number(balance?.quantity || 0);
+      if (quantity <= Number(item.minStock)) alerts.push({
+        itemType: "PRODUCT", itemId: item._id, name: item.name,
+        quantity, minStock: item.minStock, unit: item.inventoryUnit || "unidad",
+        missingBalance: !balance,
+      });
+    }
+    alerts.sort((a, b) => (a.quantity - a.minStock) - (b.quantity - b.minStock));
+    return res.json({ count: alerts.length, alerts });
+  } catch (error) {
+    console.error("getStockAlerts:", error);
+    return res.status(500).json({ error: "Error al consultar alertas de stock" });
   }
 };
 
@@ -118,4 +184,5 @@ module.exports = {
   getBalances,
   getBalance,
   getMovements,
+  getAlerts,
 };

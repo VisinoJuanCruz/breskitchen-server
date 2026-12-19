@@ -9,6 +9,10 @@ const { StockBalance } = require("../models/stockBalance");
 const { StockMovement } = require("../models/stockMovement");
 const { AuditEvent } = require("../models/auditEvent");
 const stockService = require("../services/stock.service");
+const {
+  connectTestDatabase,
+  assertTestDatabase,
+} = require("./helpers/testDatabase");
 
 // ============================================================
 // CONFIGURACIÓN DE TESTS
@@ -20,38 +24,6 @@ const TEST_OPERATION_PREFIX = `stock-test-${TEST_RUN_ID}-`;
 const testOperationId = (label) =>
   `${TEST_OPERATION_PREFIX}${label}-${randomUUID()}`;
 
-const buildTestMongoUri = () => {
-  if (process.env.NODE_ENV !== "test") {
-    throw new Error("La conexión de integración requiere NODE_ENV=test");
-  }
-
-  if (process.env.TEST_MONGO_ALLOW_EXTERNAL_DB !== "true") {
-    throw new Error("La conexión externa de tests no está habilitada");
-  }
-
-  const { USERDATABASE, PASSWORDDATABASE, MONGODB_DATABASE } = process.env;
-
-  if (!USERDATABASE || !PASSWORDDATABASE || !MONGODB_DATABASE) {
-    throw new Error("Faltan variables de conexión en .env.test");
-  }
-
-  if (MONGODB_DATABASE !== "develop") {
-    throw new Error(
-      "Los tests solamente pueden ejecutarse contra la base develop",
-    );
-  }
-
-  const username = encodeURIComponent(USERDATABASE);
-  const password = encodeURIComponent(PASSWORDDATABASE);
-
-  return (
-    `mongodb+srv://${username}:${password}` +
-    `@breskitchencluster.hqmk53c.mongodb.net/${MONGODB_DATABASE}`
-  );
-};
-
-const TEST_MONGO_URI = buildTestMongoUri();
-
 const integrationEnabled = true;
 
 let ingredientId;
@@ -62,13 +34,7 @@ const adminId = new mongoose.Types.ObjectId();
 // ============================================================
 
 const clearStockCollections = async () => {
-  if (process.env.NODE_ENV !== "test") {
-    throw new Error("Limpieza bloqueada: NODE_ENV debe ser test");
-  }
-
-  if (mongoose.connection.name !== "develop") {
-    throw new Error("Limpieza bloqueada: la base debe ser develop");
-  }
+  assertTestDatabase();
 
   const operationFilter = {
     operationId: {
@@ -156,7 +122,7 @@ test(
     skip: !integrationEnabled,
   },
   async (t) => {
-    await mongoose.connect(TEST_MONGO_URI);
+    await connectTestDatabase();
 
     t.after(async () => {
       try {
@@ -203,7 +169,11 @@ test(
         operationId: initialId,
       });
 
-      assert.equal(movements.length, 1);
+      assert.equal(
+        movements.length,
+        1,
+        `Se esperaban 1 StockMovement y se encontraron ${movements.length}`,
+      );
     });
 
     // --------------------------------------------------------
@@ -327,7 +297,8 @@ test(
             quantity: movement.quantityBefore,
             version: movement.balanceVersion,
             processingOperationId: operationId,
-            processingExpiresAt: new Date(Date.now() + 60000),
+            processingAttemptId: "stale-attempt",
+            processingExpiresAt: new Date(Date.now() - 1000),
           },
         },
       );
@@ -432,7 +403,8 @@ test(
             quantity: movement.quantityAfter,
             version: movement.balanceVersion + 1,
             processingOperationId: operationId,
-            processingExpiresAt: new Date(Date.now() + 60000),
+            processingAttemptId: "stale-attempt",
+            processingExpiresAt: new Date(Date.now() - 1000),
           },
         },
       );
@@ -548,7 +520,8 @@ test(
           unit: "kg",
           version: 0,
           processingOperationId: operationId,
-          processingExpiresAt: new Date(Date.now() + 30000),
+          processingAttemptId: "stale-attempt",
+          processingExpiresAt: new Date(Date.now() - 1000),
         });
 
         await StockMovement.create({
@@ -586,7 +559,11 @@ test(
           operationId,
         });
 
-        assert.equal(movements.length, 1);
+        assert.equal(
+          movements.length,
+          1,
+          `Se esperaban 1 StockMovement y se encontraron ${movements.length}`,
+        );
       },
     );
 
@@ -630,5 +607,318 @@ test(
         assert.equal(failed.status, "FAILED");
       },
     );
+
+    // --------------------------------------------------------
+    // 11. Recuperación de operación histórica
+    // --------------------------------------------------------
+
+    (await t.test(
+      "recuperar una operación histórica no altera el saldo actual",
+      async () => {
+        await clearStockCollections();
+        await createIngredient();
+
+        const initialOperationId = testOperationId("historical-initial");
+        const consumptionOperationId = testOperationId(
+          "historical-consumption",
+        );
+
+        await createAdjustment({
+          operationId: initialOperationId,
+          lineKey: "initial",
+          delta: 10,
+          isInitial: true,
+        });
+
+        await createAdjustment({
+          operationId: consumptionOperationId,
+          lineKey: "consumption",
+          delta: -3,
+          isInitial: false,
+        });
+
+        let balance = await getBalance();
+        assert.equal(balance.quantity, 7);
+
+        const recovered =
+          await stockService.recoverAdjustment(initialOperationId);
+
+        assert.equal(recovered.status, "CONFIRMED");
+
+        balance = await getBalance();
+        assert.equal(balance.quantity, 7);
+
+        const movement = await StockMovement.findOne({
+          operationId: initialOperationId,
+        });
+
+        assert.equal(movement.status, "CONFIRMED");
+      },
+    ),
+      // --------------------------------------------------------
+      // 12. Concurrencia con el mismo operationId
+      // --------------------------------------------------------
+
+      await t.test(
+        "dos ejecuciones simultáneas con el mismo operationId son idempotentes",
+        async () => {
+          await clearStockCollections();
+          await createIngredient();
+
+          const operationId = testOperationId("same-operation");
+
+          const payload = {
+            operationId,
+            lineKey: "same-line",
+            delta: 10,
+            isInitial: true,
+          };
+
+          const results = await Promise.allSettled([
+            createAdjustment(payload),
+            createAdjustment(payload),
+          ]);
+
+          
+
+          assert.equal(
+            results.filter((result) => result.status === "fulfilled").length,
+            2,
+            "Ambas solicitudes deberían obtener una operación confirmada",
+          );
+
+          const balance = await getBalance();
+          assert.equal(balance.quantity, 10);
+
+          const movements = await StockMovement.find({ operationId });
+          assert.equal(
+            movements.length,
+            1,
+            `Se esperaban 1 StockMovement y se encontraron ${movements.length}`,
+          );
+
+          const auditEvents = await AuditEvent.find({ operationId });
+          assert.equal(
+            auditEvents.length,
+            1,
+            `Se esperaba 1 AuditEvent y se encontraron ${auditEvents.length}`,
+          );
+        },
+      ),
+      // --------------------------------------------------------
+      // 13. Recuperación de auditoría faltante
+      // --------------------------------------------------------
+
+      await t.test(
+        "una auditoría fallida se genera al recuperar la operación",
+        async () => {
+          await clearStockCollections();
+          await createIngredient();
+
+          const operationId = testOperationId("audit-recovery");
+
+          const originalCreate = AuditEvent.create;
+
+          let firstAttemptError;
+
+          try {
+            AuditEvent.create = async () => {
+              throw new Error("Fallo simulado al crear auditoría");
+            };
+
+            await createAdjustment({
+              operationId,
+              lineKey: "audit-line",
+              delta: 10,
+              isInitial: true,
+            });
+          } catch (error) {
+            firstAttemptError = error;
+          } finally {
+            AuditEvent.create = originalCreate;
+          }
+
+          assert.ok(
+            firstAttemptError,
+            "La primera ejecución debería detectar el fallo de auditoría",
+          );
+
+          const movement = await StockMovement.findOne({ operationId });
+
+          assert.equal(
+            movement.status,
+            "CONFIRMED",
+            "El movimiento no debería perder su confirmación por un fallo de auditoría",
+          );
+
+          const recovered = await stockService.recoverAdjustment(operationId);
+
+          assert.equal(recovered.status, "CONFIRMED");
+
+          const auditEvents = await AuditEvent.find({ operationId });
+
+          assert.equal(
+            auditEvents.length,
+            1,
+            "La recuperación debe generar exactamente un evento de auditoría",
+          );
+        },
+      ),
+      // --------------------------------------------------------
+      // 14. Bloqueo durante una operación pendiente de recuperación
+      // --------------------------------------------------------
+
+      await t.test(
+        "otra operación no modifica el saldo mientras existe una recuperación pendiente",
+        async () => {
+          await clearStockCollections();
+          await createIngredient();
+
+          await createAdjustment({
+            operationId: testOperationId("lock-initial"),
+            lineKey: "initial",
+            delta: 10,
+            isInitial: true,
+          });
+
+          const pendingOperationId = testOperationId("lock-pending");
+
+          await createAdjustment({
+            operationId: pendingOperationId,
+            lineKey: "pending",
+            delta: 5,
+            isInitial: false,
+          });
+
+          const movement = await StockMovement.findOne({
+            operationId: pendingOperationId,
+          });
+
+          const balance = await getBalance();
+
+          assert.equal(balance.quantity, 15);
+
+          // Simula una caída después de aplicar el saldo.
+          await StockMovement.collection.updateOne(
+            { _id: movement._id },
+            {
+              $set: {
+                status: "BALANCE_APPLIED",
+              },
+            },
+          );
+
+          await StockAdjustment.collection.updateOne(
+            { operationId: pendingOperationId },
+            {
+              $set: {
+                status: "CONFIRMING",
+              },
+            },
+          );
+
+          await StockBalance.collection.updateOne(
+            { _id: balance._id },
+            {
+              $set: {
+                processingOperationId: pendingOperationId,
+                processingAttemptId: "active-attempt",
+                processingExpiresAt: new Date(Date.now() + 60000),
+              },
+            },
+          );
+
+          // Otra operación no debe poder modificar el saldo.
+          await assert.rejects(() =>
+            createAdjustment({
+              operationId: testOperationId("blocked-operation"),
+              lineKey: "blocked",
+              delta: -3,
+              isInitial: false,
+            }),
+          );
+
+          let currentBalance = await getBalance();
+          assert.equal(currentBalance.quantity, 15);
+
+          // Primero se recupera la operación pendiente.
+          const recovered =
+            await stockService.recoverAdjustment(pendingOperationId);
+
+          assert.equal(recovered.status, "CONFIRMED");
+
+          // Ahora se permite la nueva operación.
+          await createAdjustment({
+            operationId: testOperationId("after-recovery"),
+            lineKey: "after-recovery",
+            delta: -3,
+            isInitial: false,
+          });
+
+          currentBalance = await getBalance();
+          assert.equal(currentBalance.quantity, 12);
+        },
+      ),
+      // --------------------------------------------------------
+      // 15. Concurrencia de stock inicial
+      // --------------------------------------------------------
+
+      await t.test(
+        "dos inicializaciones simultáneas permiten confirmar solamente una",
+        async () => {
+          await clearStockCollections();
+          await createIngredient();
+
+          const operationA = testOperationId("initial-race-a");
+          const operationB = testOperationId("initial-race-b");
+
+          const results = await Promise.allSettled([
+            createAdjustment({
+              operationId: operationA,
+              lineKey: "initial-a",
+              delta: 10,
+              isInitial: true,
+            }),
+
+            createAdjustment({
+              operationId: operationB,
+              lineKey: "initial-b",
+              delta: 20,
+              isInitial: true,
+            }),
+          ]);
+
+          assert.equal(
+            results.filter((result) => result.status === "fulfilled").length,
+            1,
+            "Solamente una inicialización debería confirmarse",
+          );
+
+          const adjustments = await StockAdjustment.find({
+            operationId: { $in: [operationA, operationB] },
+            status: "CONFIRMED",
+          });
+
+          assert.equal(adjustments.length, 1);
+
+          const movements = await StockMovement.find({
+            operationId: { $in: [operationA, operationB] },
+            status: "CONFIRMED",
+          });
+
+          assert.equal(
+            movements.length,
+            1,
+            `Se esperaban 1 StockMovement y se encontraron ${movements.length}`,
+          );
+
+          const balance = await getBalance();
+
+          assert.ok(
+            balance.quantity === 10 || balance.quantity === 20,
+            `Saldo inesperado: ${balance.quantity}`,
+          );
+        },
+      ));
   },
 );

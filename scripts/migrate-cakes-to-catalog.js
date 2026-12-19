@@ -24,6 +24,7 @@ try {
 }
 
 const APPLY = process.argv.includes("--apply");
+const MIGRATE_RECIPES = process.argv.includes("--migrate-recipes");
 
 const VALID_UNITS = ["kg", "g", "l", "ml", "unidad"];
 
@@ -201,14 +202,36 @@ async function main() {
   // 1. Cargar datos existentes
   // --------------------------------------------------
 
-  const cakes = await Cake.find({}).lean();
+  const allCakes = await Cake.find({}).lean();
 
   const existingCategories = await Category.find({}).lean();
   const existingProducts = await Product.find({}).lean();
   const existingRecipes = await Recipe.find({}).lean();
 
+  const productsByIdForEligibility = new Map(existingProducts.map((product) => [String(product._id), product]));
+  const productsByLegacyIdForEligibility = new Map(existingProducts.filter((product) => product.legacyCakeId).map((product) => [String(product.legacyCakeId), product]));
+  const ambiguousCakeLinks = [];
+  const cakes = allCakes.filter((cake) => {
+    const id = String(cake._id);
+    const byId = productsByIdForEligibility.get(id);
+    const byLegacy = productsByLegacyIdForEligibility.get(id);
+    if (byId && byLegacy && String(byId._id) !== String(byLegacy._id)) {
+      ambiguousCakeLinks.push(`${cake.name || id} (${id})`);
+      return false;
+    }
+    if (byId && byId.legacyCakeId && String(byId.legacyCakeId) !== id) {
+      ambiguousCakeLinks.push(`${cake.name || id} (${id}): el Product con el mismo _id apunta a otro Cake`);
+      return false;
+    }
+    return Boolean(byLegacy || byId);
+  });
+
   const errors = [];
   const warnings = [];
+  if (ambiguousCakeLinks.length) {
+    throw new Error(`Hay asociaciones ambiguas entre Cake y Product: ${ambiguousCakeLinks.join("; ")}. No se aplicaron cambios.`);
+  }
+  console.log(`Cakes históricos sin Product asociado (se omiten): ${allCakes.length - cakes.length}`);
 
   const categoryMap = new Map();
   const ingredientIds = new Set();
@@ -491,6 +514,7 @@ async function main() {
 
     if (
       productById &&
+      productById.legacyCakeId &&
       !compareIds(productById.legacyCakeId, cake._id)
     ) {
       logError(
@@ -549,11 +573,7 @@ async function main() {
   console.log(`Productos existentes: ${existingProducts.length}`);
 
   console.log(
-    `Productos que necesitan crearse: ${
-      cakes.filter(
-        (cake) => !productsById.has(String(cake._id)),
-      ).length
-    }`,
+    `Cakes vinculados a un Product: ${cakes.filter((cake) => productsById.has(String(cake._id)) || productsByLegacyId.has(String(cake._id))).length}`,
   );
 
   console.log(`Recetas candidatas: ${cakesWithRecipes.length}`);
@@ -589,96 +609,22 @@ async function main() {
   if (!APPLY) {
     console.log("\nValidación correcta.");
     console.log("No se modificó ninguna colección.");
-    console.log(
-      "Para aplicar: npm run migrate:catalog:apply",
-    );
+    console.log("La migración de recetas queda pendiente; no ejecutar una migración de escritura en esta etapa.");
 
     return;
   }
 
-  // --------------------------------------------------
-  // 9. Crear o reutilizar categorías
-  // --------------------------------------------------
-
-  console.log("\n=== CREANDO / REUTILIZANDO CATEGORÍAS ===");
-
-  const categoryIds = new Map();
-
-  for (const categoryData of categoryMap.values()) {
-    let category = await Category.findOne({
-      normalizedName: categoryData.normalizedName,
-    });
-
-    if (!category) {
-      category = await Category.create(categoryData);
-
-      console.log(`  [CREADA] ${category.name}`);
-    } else {
-      console.log(`  [EXISTENTE] ${category.name}`);
-    }
-
-    categoryIds.set(
-      categoryData.normalizedName,
-      category._id,
-    );
+  if (!MIGRATE_RECIPES) {
+    console.log("\nLa migración de recetas está diferida hasta terminar la implementación del nuevo modelo.");
+    console.log("No se modificó ninguna colección.");
+    return;
   }
 
-  // --------------------------------------------------
-  // 10. Migrar productos
-  // --------------------------------------------------
+  throw new Error("La migración de recetas está deshabilitada en esta entrega. Primero debe cerrarse el modelo RecipeVariant/RecipeOutput y diseñarse la conversión histórica. No se aplicó ningún cambio.");
 
-  console.log("\n=== MIGRANDO PRODUCTOS ===");
-
-  let productsCreated = 0;
-  let productsReused = 0;
-
-  for (const cake of cakes) {
-    const categoryData = normalizeCategory(cake.category);
-
-    const categoryId = categoryIds.get(
-      categoryData.normalizedName,
-    );
-
-    const existingProduct =
-      (await Product.findById(cake._id)) ||
-      (await Product.findOne({ legacyCakeId: cake._id }));
-
-    if (existingProduct) {
-      productsReused++;
-
-      console.log(`  [EXISTENTE] ${cake.name}`);
-
-      continue;
-    }
-
-    await Product.create({
-      _id: cake._id,
-
-      name: cake.name,
-      description: cake.description || "",
-
-      category: categoryId,
-
-      price: Number(cake.price),
-      discountRate: Number(cake.discountRate || 0),
-
-      ofer: Boolean(cake.ofer),
-
-      image: cake.image || "",
-      imagePublicId: cake.imagePublicId || null,
-
-      carousel: Boolean(cake.carousel),
-      outstanding: Boolean(cake.outstanding),
-
-      isActive: true,
-
-      legacyCakeId: cake._id,
-    });
-
-    productsCreated++;
-
-    console.log(`  [CREADO] ${cake.name}`);
-  }
+  // No se crean Products ni categorías durante esta migración.
+  // El catálogo vigente ya está representado por Product; aquí solo se
+  // preparan recetas de Cakes que tengan una asociación inequívoca.
 
   // --------------------------------------------------
   // 11. Migrar recetas, versiones y salidas
@@ -780,9 +726,14 @@ async function main() {
     }
 
     // Buscar o crear RecipeOutput.
+    const linkedProduct = await Product.findOne({
+      $or: [{ legacyCakeId: cake._id }, { _id: cake._id }],
+    });
+    if (!linkedProduct) throw new Error(`No se pudo resolver el Product asociado a ${cake.name}.`);
+
     const existingOutput = await RecipeOutput.findOne({
       recipeVersion: version._id,
-      product: cake._id,
+      product: linkedProduct._id,
     });
 
     if (!existingOutput) {
@@ -790,7 +741,7 @@ async function main() {
 
       await RecipeOutput.create({
         recipeVersion: version._id,
-        product: cake._id,
+        product: linkedProduct._id,
         quantity: yieldData.quantity,
         unit: yieldData.unit,
         name: yieldData.name,
@@ -812,8 +763,7 @@ async function main() {
 
   console.log("\n=== MIGRACIÓN FINALIZADA ===");
 
-  console.log(`Productos creados: ${productsCreated}`);
-  console.log(`Productos reutilizados: ${productsReused}`);
+  console.log(`Cakes históricos omitidos: ${allCakes.length - cakes.length}`);
 
   console.log(`Recetas creadas: ${recipesCreated}`);
   console.log(`Recetas reutilizadas: ${recipesReused}`);
